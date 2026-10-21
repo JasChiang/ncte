@@ -170,7 +170,7 @@ def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> 
             conn, c["id"], pos(conn, book_id, max(p["_at"] for p in part)) if start is not None else None)
         if said.get(item["ja"]):
             item["readings"] = said[item["ja"]]
-        item.update({k: basics[k] for k in ("gender", "narrator") if k in basics})
+        item.update({k: basics[k] for k in ("gender", "gender_basis", "narrator") if k in basics})
         if imp := impression_at(conn, c["id"], start):  # the way of speaking in force where the stretch begins
             item["voice"] = imp["voice"]
             if imp.get("voice_toward"):

@@ -27,7 +27,7 @@ from ..analysis.memory_update import apply_memory_update, build_memory_payload
 from ..analysis.naming import apply_naming, auto_settle, build_naming_payload, model_view, pending
 from ..analysis.scene import apply_scene_analysis, build_analysis_payload, forget_scene_cards, get_scene
 from ..analysis.split_read import MIN_PART, call_in_parts, even_parts, merge_outputs, subset_payload
-from ..errors import ContentBlockedError, FatalAPIError, LLMError, ModelOutputError
+from ..errors import ContentBlockedError, EmptyAnswerError, FatalAPIError, LLMError, ModelOutputError
 from ..llm.prompt_loader import load_prompt
 from ..llm.schemas import MemoryUpdateOutput, NamingOutput, SceneAnalysisOutput, VerifyOutput
 from ..memory.db import Transaction, utcnow
@@ -550,8 +550,10 @@ class ContextOrchestrator(Orchestrator):
                                        blocked, min_part=1)
             except FatalAPIError:
                 raise
-            except LLMError as exc:  # those characters stay without a gender
-                self._finding(None, "gender_gaps_failed", "low", str(exc)[:300])
+            except LLMError as exc:  # those characters stay without a gender: said in the report, and the step is partial
+                names = "、".join(c["name"] for c in req["characters"])
+                self._finding(None, "gender_gaps_failed", "medium",
+                              f"{len(lk['_chars'])} 個角色沒問到性別（{names[:200]}）：{str(exc)[:200]}")
                 stats["failed"] += len(lk["_chars"])
                 continue
             stats["blocked"] += len(blocked)
@@ -562,8 +564,11 @@ class ContextOrchestrator(Orchestrator):
             with self.lock:
                 stats.update(gender_gaps.apply(self.conn, self.book.id, results))
         if record_job:
-            self._set_job("gender_gaps", self.book.id, "succeeded", None, stats)
+            self._set_job("gender_gaps", self.book.id, "partial" if stats["failed"] or stats["blocked"] else "succeeded",
+                          None, stats)
         self.log(f"genders asked again: {stats}")
+        if stats["failed"]:
+            self.log(f"  {stats['failed']} characters were not asked (the request failed): they stay without a gender")
         return stats
 
     def relations_pass(self, *, record_job: bool = True) -> int:
@@ -1375,7 +1380,8 @@ class ContextOrchestrator(Orchestrator):
         self.check_budget(est)
         correction = None
         model = self.model_for(stage)
-        for attempt in range(2):
+        wrong = empty = 0
+        while True:
             try:
                 parsed, _rid, mode = call_structured(
                     self.client, self.recorder, stage=stage, model=model, prompt=prompt, payload=payload,
@@ -1384,11 +1390,19 @@ class ContextOrchestrator(Orchestrator):
                 if model == self.model:
                     self.translator.mode = mode
                 return parsed
+            except EmptyAnswerError:
+                # no answer at all (a CLI turn that ended empty): nothing to correct, the same request again — two
+                # empty turns in a row happen (2026-10-21: a whole step lost to them), so a few times
+                empty += 1
+                if empty > self.EMPTY_RETRIES:
+                    raise
             except ModelOutputError as exc:
-                if attempt == 1:
+                wrong += 1
+                if wrong == 2:
                     raise
                 correction = str(exc)
-        raise AssertionError("unreachable")
+
+    EMPTY_RETRIES = 3  # empty answers asked again, on top of the one corrected retry of a wrong answer
 
     LONG_SCENE = 1.5  # a scene longer than this many times max_scene_units is read in even parts (it stays one scene)
 

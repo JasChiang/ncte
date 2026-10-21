@@ -143,6 +143,8 @@ def memory_context(conn: sqlite3.Connection, book_id: str, *, scene: sqlite3.Row
             card["readings"] = said[v["name_ja"]]
         if v.get("gender"):
             card["gender"] = v["gender"]
+            if v.get("gender_basis"):
+                card["gender_basis"] = v["gender_basis"]
         if v.get("narrator"):
             card["narrator"] = True
         from .repository import impression_at
