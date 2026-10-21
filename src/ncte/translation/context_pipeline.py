@@ -615,12 +615,16 @@ class ContextOrchestrator(Orchestrator):
         if cut and self._paused("relations"):  # put together from all pairs at once: asked again on resume
             return 0
         n = 0
+        stats: dict[str, int] = {}
         if results:
             with self.lock:
-                n = relations.apply(self.conn, self.book.id, results)
+                n = relations.apply(self.conn, self.book.id, results, stats=stats)
         if record_job:
-            self._set_job("relations", self.book.id, "succeeded", None, {"relations": n, "pairs": len(pairs)})
-        self.log(f"relations: {n} ({len(pairs)} pairs asked, {len(again)} asked again)")
+            self._set_job("relations", self.book.id, "succeeded", None, {"relations": n, "pairs": len(pairs), **stats})
+        missing = stats.get("known_from_missing", 0)
+        self.log(f"relations: {n} ({len(pairs)} pairs asked, {len(again)} asked again"
+                 + (f"; {missing} without where they can be known: shown from their latest evidence" if missing else "")
+                 + ")")
         return n
 
     def house_style_pass(self, *, record_job: bool = True) -> dict[str, int]:

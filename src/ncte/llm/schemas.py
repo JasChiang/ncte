@@ -469,6 +469,8 @@ class RelationOut(_M):
     a_is: str  # what a is to b: 父親
     b_is: str  # what b is to a: 女兒
     facts: list[str]  # evidence refs that show it (n… notes made while reading, f… facts)
+    # the one of ``facts`` from which a reader can know it (with what came before); shown to translation from there
+    known_from: str = ""
     reason: str
     kind: Literal["identity", "feeling", "same_person"] = "identity"
     certainty: Literal["explicit", "inferred"] = "explicit"
