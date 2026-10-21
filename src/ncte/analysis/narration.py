@@ -90,6 +90,11 @@ def for_scene(conn: sqlite3.Connection, book_id: str, scene: sqlite3.Row,
 
     st = json.loads(scene["state_json"] or "{}").get("narration") or {}
     out: dict[str, Any] = {}
+    if segments := [{"units": g["units"], "voice": g["voice"], "person": g.get("person") or "unclear",
+                     **({"teller": names.get(g["teller"], g["teller"]) if names is not None else g["teller"]}
+                        if g.get("teller") and (names is None or g["teller"] in names) else {})}
+                    for g in st.get("segments") or []]:
+        out["segments"] = segments  # stretches in another voice (ADR-083); a teller not yet known by name: left out
     if st.get("person") in ("first", "third") and st.get("check") != "conflict":
         out["person"] = st["person"]
         for key in ("narrator", "focal"):
@@ -100,7 +105,7 @@ def for_scene(conn: sqlite3.Connection, book_id: str, scene: sqlite3.Row,
     else:
         whole = person(conn, book_id)
         if whole is None:
-            return None
+            return out or None
         out["person"] = whole
     return out
 
