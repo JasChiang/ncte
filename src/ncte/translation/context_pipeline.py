@@ -831,8 +831,10 @@ class ContextOrchestrator(Orchestrator):
         return story_hrefs(self.conn, self.book.id)
 
     def _pass_status(self, stats: dict[str, int]) -> str:
-        # a stretch refused or failed was not looked at; with chosen paragraphs only, the book was not looked at whole
-        return "partial" if stats["blocked"] or stats["failed"] or self.opts.unit_ids else "succeeded"
+        # a stretch refused or failed was not looked at, nor a paragraph left without the verdict asked for (ADR-055);
+        # with chosen paragraphs only, the book was not looked at whole
+        return "partial" if stats["blocked"] or stats["failed"] or stats.get("no_verdict") or self.opts.unit_ids \
+            else "succeeded"
 
     def _reader_part(self, part: list[dict[str, Any]], prompt: Any, stats: dict[str, int],
                      before: list[dict[str, Any]] | None = None) -> None:
@@ -1048,6 +1050,32 @@ class ContextOrchestrator(Orchestrator):
                                   mark=mark)
         return stats, stopped
 
+    def _verdicts_asked_again(self, parsed: Any, valid: set[str], visible: list[dict[str, Any]],
+                              cast: Any, extra: dict[str, Any], stage: str, prompt: Any) -> Any:
+        """With verdicts asked for: the paragraphs a stretch's answer left without one are sent again, alone (once);
+        the rest is not checked twice. What still has none is counted as not looked at."""
+        from ..llm.schemas import ProofreadOutput
+
+        answered = {c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues}
+        missing = [p for p in visible if p["unit_id"] in valid - answered]
+        if not missing:
+            return parsed
+        blocked: list[str] = []
+        try:
+            again = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
+                                  {"task": "proofread", "paragraphs": missing, "characters": cast, **extra,
+                                   "verdicts": True}, "paragraphs", blocked)
+        except FatalAPIError:
+            raise
+        except LLMError:
+            return parsed  # counted as without a verdict by the caller
+        if again is None:
+            return parsed
+        assert isinstance(again, ProofreadOutput)
+        asked = {p["unit_id"] for p in missing} - set(blocked)
+        return ProofreadOutput(checked=[*parsed.checked, *(c for c in again.checked if c.unit_id in asked)],
+                               issues=[*parsed.issues, *(it for it in again.issues if it.unit_id in asked)])
+
     def _proofread_part(self, part: list[dict[str, Any]], before: list[dict[str, Any]], prompt: Any,
                         stats: dict[str, int]) -> None:
         from ..analysis import proofread
@@ -1083,11 +1111,17 @@ class ContextOrchestrator(Orchestrator):
             return
         assert isinstance(parsed, ProofreadOutput)
         valid = {p["unit_id"] for p in part} - set(blocked)  # what was really checked against the source
-        stats["checked"] += len(valid)
         looked = valid
-        if self.cfg.context.proofread_verdicts:  # paragraphs the model gave no verdict for were not looked at
-            looked = valid & {c.unit_id for c in parsed.checked}
+        if self.cfg.context.proofread_verdicts:  # paragraphs the model gave no verdict for were not looked at (ADR-055)
+            parsed = self._verdicts_asked_again(parsed, valid, visible, cast, extra, stage, prompt)
+            looked = valid & ({c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues})
+            stats["sent"] = stats.get("sent", 0) + len(valid)
             stats["no_verdict"] = stats.get("no_verdict", 0) + len(valid - looked)
+            for uid in sorted(valid - looked):
+                self._finding(uid, "proofread_no_verdict", "low", "proofreading gave no verdict for this paragraph, "
+                              "asked again on its own", translation_id=tids.get(uid))
+            valid = looked  # only what was answered for counts as checked
+        stats["checked"] += len(valid)
         _outlived(self, stats, {u: tids[u] for u in looked}, parsed.issues, "proofread",
                   ("review:proofread_%", "fix_still_wrong", "fix_undecided", "fix_regressed"))
         conflicts = in_conflict(self, valid)
