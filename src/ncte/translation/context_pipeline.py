@@ -45,6 +45,8 @@ PART_BEFORE = 4  # paragraphs of the part before, given to a later part of a lon
 
 
 class ContextOrchestrator(Orchestrator):
+    SCENE_START_CONTEXT = True
+
     def prepare(self) -> None:
         super().prepare()
         self.analyze_prompt = load_prompt("scene_analyze")
@@ -150,6 +152,7 @@ class ContextOrchestrator(Orchestrator):
                 story = story_hrefs(self.conn, self.book.id)
         prompt = load_prompt("scene_windows")
         stats = {"chapters": 0, "windows": 0, "breaks": 0, "unsure": 0, "found_chapters": 0}
+        todo: list[tuple[sqlite3.Row, list[sqlite3.Row]]] = []
         for ch in chapters:
             if end is not None and ch["start_ordinal"] > end:
                 break
@@ -157,9 +160,16 @@ class ContextOrchestrator(Orchestrator):
                 rows = sw.chapter_rows(self.conn, self.book.id, ch)
             if not rows or rows[0]["id"] in decided or (story is not None and not {r["resource_href"] for r in rows} & story):
                 continue
+            todo.append((ch, rows))
+
+        def cut(i: int) -> tuple[list[tuple[int, Any]], str]:
+            """One chapter's windows, in order (each starts from the scene the one before left open). Chapters need
+            nothing from each other — cutting reads only the chapter's own paragraphs — so they run side by side."""
+            ch, rows = todo[i]
 
             def ask(pl: dict[str, Any], label: str = ch["label"]) -> SceneWindowsOutput | None:
-                stats["windows"] += 1
+                with self.lock:
+                    stats["windows"] += 1
                 try:
                     out = self._llm("scene_windows", prompt, pl, [p["unit_id"] for p in pl["paragraphs"]])
                 except FatalAPIError:
@@ -170,21 +180,30 @@ class ContextOrchestrator(Orchestrator):
                 assert isinstance(out, SceneWindowsOutput)
                 return out
 
-            breaks, first_kind = sw.cut_chapter(rows, ask, title=ch["label"], known=ch["source"] == "toc",
-                                                max_units=self.cfg.memory.max_scene_units)
+            return sw.cut_chapter(rows, ask, title=ch["label"], known=ch["source"] == "toc",
+                                  max_units=self.cfg.memory.max_scene_units)
+
+        def keep(i: int, result: tuple[list[tuple[int, Any]], str]) -> None:
+            ch, rows = todo[i]
+            breaks, first_kind = result
             with self.lock:
-                found = sw.save(self.conn, self.book.id, rows, breaks, first_kind)
+                found = sw.save(self.conn, self.book.id, rows, breaks, first_kind, ch["source"])
                 if found and ch["source"] == "none":  # chapters the model found in a book without a TOC
                     starts = [(rows[0]["ordinal"], ch["label"])] + [
                         (r["ordinal"], "") for r in rows if r["id"] in set(found)]
                     with Transaction(self.conn):
                         save_chapters(self.conn, self.book.id, starts, "model")
-                        self.conn.executemany("UPDATE scene_breaks SET origin='chapter' WHERE book_id=? AND unit_id=?",
-                                              [(self.book.id, u) for u in found])
+                        self.conn.executemany("UPDATE scene_breaks SET origin='chapter', reason=? || reason "
+                                              "WHERE book_id=? AND unit_id=?",
+                                              [(sw.CHAPTER_START["model"] + "：", self.book.id, u) for u in found])
             stats["chapters"] += 1
             stats["breaks"] += len(breaks)
             stats["unsure"] += sum(not b.sure for _, b in breaks)
             stats["found_chapters"] += len(found)
+
+        if self._side_by_side(len(todo), cut, keep, "cutting scenes"):
+            self.log(f"scenes cut by chapter (stopped): {stats}")
+            return stats  # the chapters not cut yet are cut on resume
         with self.lock:
             segment_book(self.conn, self.cfg, self.book.id)
         self.log(f"scenes cut by chapter: {stats}")
