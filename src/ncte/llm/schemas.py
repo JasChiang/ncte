@@ -377,6 +377,7 @@ class VerifyItem(_M):
     answer: str  # character id | unknown ; female | male | unknown ; same | different | unsure ; a question: a sentence
     reason: str
     character_id: str = ""  # a question's answer may name who it is about (ADR-067)
+    evidence: list[str] = Field(default_factory=list)  # an action's answer: the codes of the paragraphs it rests on
 
 
 class VerifyOutput(_M):
