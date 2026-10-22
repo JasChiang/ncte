@@ -55,7 +55,8 @@ def test_an_inferred_action_given_to_someone_absent_is_asked_with_the_rest_of_it
     items = [i for i in v.collect(conn, book.id) if i["kind"] == "action"]
     assert [i["ref"] for i in items] == [f"a:{sc['id']}:0"]  # not the present one, not the explicit one
     item = items[0]
-    assert item["first_answer"] == ["爺爺"] and absent in item["candidates"] and other in item["candidates"]
+    assert "first_answer" not in item and "summary" not in item  # the reading's answer is not shown
+    assert item["_first"] == [other] and absent in item["candidates"] and other in item["candidates"]
     assert item["paragraphs"][0]["text"].startswith("▶ ")
     assert len(item["paragraphs"]) == len(rows)  # a short scene: all of it, the later evidence included
     assert set(item["_codes"].values()) == {r["id"] for r in rows}
@@ -69,13 +70,21 @@ def test_the_answer_moves_the_action_and_it_is_not_asked_again(conn, cfg, fixtur
     item = next(i for i in v.collect(conn, book.id) if i["kind"] == "action")
     last = item["paragraphs"][-1]["p"]
     parsed = VerifyOutput.model_validate({"items": [{"ref": item["ref"], "answer": absent, "reason": "孫なし確定",
-                                                     "evidence": [last]}]})
+                                                     "evidence": [last], "summary": "母親叮嚀了她"}]})
     stats = v.apply(conn, book.id, [item], parsed, lambda *a: None)
     assert stats["actions_changed"] == 1
     act = json.loads(conn.execute("SELECT state_json FROM scenes WHERE id=?", (sc["id"],)).fetchone()[0])["actions"][0]
     assert act["subject_candidates"] == [absent] and act["status"] == "inferred" and act["verified"]
     assert act["verify"]["before"] == [other] and act["verify"]["evidence"] == [item["_codes"][last]]
+    # the reading's summary named the one it guessed: the second look's own line replaces it
+    assert act["summary"] == "母親叮嚀了她" and act["verify"]["summary_before"] == "祖父に言われた"
     assert not [i for i in v.collect(conn, book.id) if i["kind"] == "action"]
+    from ncte.memory.retrieval import memory_context
+
+    rows_ = conn.execute("SELECT * FROM units WHERE scene_id=? AND translatable=1 ORDER BY ordinal", (sc["id"],)).fetchall()
+    scene = conn.execute("SELECT * FROM scenes WHERE id=?", (sc["id"],)).fetchone()
+    sent = memory_context(conn, book.id, scene=scene, batch_rows=rows_[:1])["scene"]["omitted_arguments"]
+    assert sent[0]["subject_candidates"] == ["母親"] and "verify" not in sent[0] and "verified" not in sent[0]
 
 
 def test_an_answer_without_the_passage_it_rests_on_changes_nothing(conn, cfg, fixtures):

@@ -378,6 +378,7 @@ class VerifyItem(_M):
     reason: str
     character_id: str = ""  # a question's answer may name who it is about (ADR-067)
     evidence: list[str] = Field(default_factory=list)  # an action's answer: the codes of the paragraphs it rests on
+    summary: str = ""  # an action's answer: the action in one line, saying who does it
 
 
 class VerifyOutput(_M):

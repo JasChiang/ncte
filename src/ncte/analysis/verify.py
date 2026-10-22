@@ -261,8 +261,11 @@ def action_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]
     """Actions the reading only inferred (or could not place) and gave to someone who is not in the scene — no
     participant, speaker or narrator there: typically a line quoted from someone absent (「〜って言われて」). Inside the
     scene's reading this is one small part of a long request; asked alone, with the scene's text from a little before
-    it to its end (where the evidence often is), the same model reads it with care. Who did it stays the model's call;
-    an action the second look answered is not asked again until the scene is read again."""
+    it to its end (where the evidence often is), the same model reads it with care. The question shows neither the
+    reading's answer nor its summary of the action (which names that answer): the model reads the passage fresh and the
+    program compares. The passage runs from the scene's start (or a few paragraphs before the action when the scene is
+    long) through the end of the scene — never past it. Who did it stays the model's call, and stays ``inferred``; an
+    action the second look answered is not asked again until the scene is read again."""
     from ..memory.visibility import visible_names
 
     out = []
@@ -288,7 +291,8 @@ def action_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]
             paras: list[dict[str, str]] = []
             codes: dict[str, str] = {}
             used = 0
-            for k in range(max(0, k0 - CONTEXT_UNITS), len(rows)):
+            lead = sum(len(match_text(r["plain_text"])[:FULL_CHARS]) for r in rows[:k0 + 1])
+            for k in range(0 if lead <= ACTION_CHARS // 2 else max(0, k0 - CONTEXT_UNITS), len(rows)):
                 text = match_text(rows[k]["plain_text"])[:FULL_CHARS]
                 if used + len(text) > ACTION_CHARS and k > k0:
                     break
@@ -296,11 +300,11 @@ def action_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]
                 codes[code] = rows[k]["id"]
                 paras.append({"p": code, "text": ("▶ " if k == k0 else "") + text})
                 used += len(text)
-            out.append({"ref": f"a:{sc['id']}:{i}", "kind": "action", "summary": a.get("summary", ""),
-                        "first_answer": [names.get(x, x) for x in a["subject_candidates"]],
+            out.append({"ref": f"a:{sc['id']}:{i}", "kind": "action",
                         "done_to": [names.get(x, x) for x in a.get("object_candidates") or []],
                         "paragraphs": paras, "candidates": dict(sorted(names.items())),
-                        "_codes": codes, "_version": str(sc["version"])})
+                        "_summary": a.get("summary", ""), "_first": list(a["subject_candidates"]),
+                        "_codes": codes, "_version": f"{sc['version']}|{','.join(a['subject_candidates'])}"})
     return out
 
 
@@ -425,7 +429,7 @@ def apply(conn: sqlite3.Connection, book_id: str, items: list[dict[str, Any]], p
             acts = state.get("actions") or []
             who = [x.strip() for x in answer.split(",") if x.strip()] if answer != "unknown" else []
             cited = [c for c in a.evidence if c in item["_codes"]]
-            if not idx.isdigit() or int(idx) >= len(acts) or acts[int(idx)].get("summary", "") != item["summary"] \
+            if not idx.isdigit() or int(idx) >= len(acts) or acts[int(idx)].get("summary", "") != item["_summary"] \
                     or not answer_valid(item, answer) or (who and not cited):
                 stats["ignored"] += 1  # an answer without the passage it rests on changes nothing
                 continue
@@ -435,7 +439,9 @@ def apply(conn: sqlite3.Connection, book_id: str, items: list[dict[str, Any]], p
             act["verify"] = {"before": before, "reason": a.reason[:200], "evidence": [item["_codes"][c] for c in cited]}
             if who == before:
                 stats["actions_kept"] = stats.get("actions_kept", 0) + 1
-            else:
+            else:  # the reading's one-line summary names the one it guessed: replaced by the second look's own
+                act["verify"]["summary_before"] = act.get("summary", "")
+                act["summary"] = a.summary.strip()[:200]
                 act["subject_candidates"] = who
                 act["status"] = "inferred" if who else "unknown"
                 stats["actions_changed"] = stats.get("actions_changed", 0) + 1
