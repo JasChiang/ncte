@@ -8,6 +8,7 @@ found verbatim (whitespace/ruby-insensitive, ``in_source``) in those units. Reje
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -141,6 +142,12 @@ def _card_for(conn: sqlite3.Connection, book_id: str, term: str, ref: str, chars
             conn.execute("UPDATE characters SET aliases_json=?, updated_at=? WHERE id=?",
                          (json.dumps([*aliases, term], ensure_ascii=False), utcnow(), ref))
             repo.note_forms(conn, ref, [term], book_id, ordinal)
+            if (repo.is_descriptive_name(c["canonical_name"])
+                    and not repo.is_descriptive_name(term)
+                    and not repo.placeholder_name(term)
+                    and not repo._HONORIFIC_SUFFIX_RE.search(term)
+                    and not term.startswith(("《", "「", "『"))):
+                repo.promote_character_name(conn, book_id, ref, term, ordinal=ordinal)
             # the next word for the same card in this answer starts from what is written now (not the old aliases)
             chars[ref] = conn.execute("SELECT * FROM characters WHERE id=?", (ref,)).fetchone()
         return ref, None
@@ -234,9 +241,18 @@ def apply_memory_update(conn: sqlite3.Connection, book_id: str, scene: sqlite3.R
             if why:  # the words do not tell which card: left unresolved, with the reason (the rendering is kept)
                 rej(g.model_dump(), why)
             elif who is None:  # a person no card has these words for: a card of their own
-                _, created = repo.upsert_character(conn, book_id, term, name_zh=g.target_term, aliases=[],
-                                                   unit_id=first, ordinal=ordinal[first], origin="memory_update")
-                stats["characters"] += int(created)
+                # Avoid spawning a standalone card for a surname/given-name component of an existing dot-separated full name
+                is_name_part = any(
+                    term in parts
+                    for c in chars.values()
+                    if repo.findable(c)
+                    for nm in (c["canonical_name"], *json.loads(c["aliases_json"] or "[]"))
+                    if len(parts := re.split(r"[・･·]", nm)) >= 2
+                )
+                if not is_name_part:
+                    _, created = repo.upsert_character(conn, book_id, term, name_zh=g.target_term, aliases=[],
+                                                       unit_id=first, ordinal=ordinal[first], origin="memory_update")
+                    stats["characters"] += int(created)
         if repo.ensure_glossary(conn, book_id, term, g.target_term, category=g.category,
                                 origin="memory_update", first_unit_id=first):
             stats["glossary"] += 1

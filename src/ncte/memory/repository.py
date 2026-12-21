@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -187,6 +188,75 @@ def placeholder_name(name: str) -> bool:
     return name.startswith("（敘述者")
 
 
+_DESC_PREFIX_RE = re.compile(
+    r"^(?:ある|一人の|別の|近くの|次の|他の|すれ違った|命じられた|命令された|外に居る|十数名の|数名の|老いた|若い|年配の|ひときわ)"
+)
+_DESC_NOUN_RE = re.compile(
+    r"(?:女性|男性|男|女|少女|少年|青年|老人|老婆|子供|子ども|人影|人物|者|生徒|職員|騎士|貴族|給仕|使用人|侍者|従者|執事|御者|兵士|店員|商人|作業員|文官|受験者|試験官)(?:たち|達|の二人|の男|の女|の一人)?$"
+)
+_DESC_MODIFIER_RE = re.compile(r"[のたるない].*(?:女性|男性|男|女|少女|少年|青年|老人|老婆|子供|子ども|人影|人物|者|生徒|職員|騎士|貴族|給仕|使用人|侍者|従者|執事|御者|兵士|店員|商人|作業員|文官|受験者|試験官)$")
+_HONORIFIC_SUFFIX_RE = re.compile(r"(?:さん|ちゃん|くん|君|様|さま|殿|先生|教員|嬢|氏|先輩|閣下|陛下|殿下|お嬢様|お母様|お父様)$")
+
+
+def is_descriptive_name(name: str) -> bool:
+    """Whether ``name`` is a Japanese descriptive phrase rather than a proper name or concise role title."""
+    s = name.strip()
+    if not s or placeholder_name(s):
+        return False
+    if "・" in s or "･" in s or "·" in s:
+        return False
+    if _DESC_PREFIX_RE.match(s) and _DESC_NOUN_RE.search(s):
+        return True
+    if len(s) >= 5 and _DESC_MODIFIER_RE.search(s):
+        return True
+    return False
+
+
+def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new_name: str, *,
+                           new_zh: str | None = None, ordinal: int | None = None) -> bool:
+    """Upgrade a descriptive or placeholder ``canonical_name`` to a revealed proper name (spoiler-safe).
+
+    Keeps the old descriptive phrase in ``aliases_json`` at its original first-seen ordinal (``hold_forms``)
+    and records ``new_name`` at ``ordinal`` so earlier scenes never see the revealed name early.
+    """
+    new = new_name.strip()
+    if not new or placeholder_name(new) or is_descriptive_name(new):
+        return False
+    c = conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()
+    if c is None:
+        return False
+    old = str(c["canonical_name"])
+    if old == new or not (is_descriptive_name(old) or placeholder_name(old)):
+        return False
+    # Never collide with another unlabelled card already owning this canonical name in the same book
+    if conn.execute("SELECT 1 FROM characters WHERE book_id=? AND canonical_name=? AND label='' AND id!=?",
+                    (c["book_id"], new, cid)).fetchone():
+        return False
+    hold_forms(conn, c)
+    if ordinal is not None:
+        note_forms(conn, cid, [new], book_id, ordinal)
+    aliases = [a for a in json.loads(c["aliases_json"] or "[]") if a and a != new]
+    if old and old not in aliases and not placeholder_name(old):
+        aliases.append(old)
+    zh = new_zh
+    if not zh:
+        g = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? "
+                         "ORDER BY verified DESC, id LIMIT 1", (book_id, new)).fetchone()
+        zh = g[0] if g and g[0] else c["display_name_zh"]
+    conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=?, aliases_json=?, updated_at=? WHERE id=?",
+                 (new, zh, json.dumps(aliases, ensure_ascii=False), utcnow(), cid))
+    # Unify glossary entity links when both old descriptive name and new real name are registered under different entities
+    g_old = conn.execute(f"SELECT entity_id FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",
+                         (book_id, old)).fetchone()
+    g_new = conn.execute(f"SELECT entity_id FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",
+                         (book_id, new)).fetchone()
+    if g_old and g_new and g_old[0] and g_new[0] and g_old[0] != g_new[0]:
+        from .entities import merge_into
+
+        merge_into(conn, book_id, old, new, "alias", None)
+    return True
+
+
 def label_of(c: Any) -> str:
     return str(c["label"] or "") if "label" in c.keys() else ""
 
@@ -240,11 +310,18 @@ def unconfirmed_card(conn: sqlite3.Connection, book_id: str, words: str, *, alia
     cid = character_id_for(book_id, f"{words}\0{n}")
     while conn.execute("SELECT 1 FROM characters WHERE id=?", (cid,)).fetchone() is not None:
         cid = character_id_for(book_id, f"{words}\0{n}\0{cid}")
+    g_zh = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? "
+                        "ORDER BY verified DESC, id LIMIT 1", (book_id, words)).fetchone()
+    init_zh = g_zh[0] if g_zh and g_zh[0] else None
+    if not init_zh:
+        c_zh = conn.execute(f"SELECT display_name_zh FROM characters WHERE {SERIES_SCOPE} AND canonical_name=? "
+                            "AND display_name_zh IS NOT NULL LIMIT 1", (book_id, words)).fetchone()
+        init_zh = c_zh[0] if c_zh and c_zh[0] else None
     conn.execute(
         "INSERT INTO characters(id, book_id, canonical_name, display_name_zh, aliases_json, known_from_unit_id, "
         "known_from_ordinal, status, origin, created_at, updated_at, is_group, label, may_be_json, reading_keys_json, "
         "period) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (cid, book_id, words, None, json.dumps([a for a in aliases if a != words], ensure_ascii=False), unit_id,
+        (cid, book_id, words, init_zh, json.dumps([a for a in aliases if a != words], ensure_ascii=False), unit_id,
          ordinal, "partial", origin, utcnow(), utcnow(), int(is_group), n, json.dumps(may_be),
          json.dumps([key] if key else []), period))
     note_forms(conn, cid, [words, *aliases], book_id, ordinal)

@@ -84,11 +84,76 @@ def char_names(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
             for r in conn.execute(f"SELECT * FROM characters WHERE {SERIES_SCOPE}", (book_id,))}
 
 
+def promote_descriptive_cards(conn: sqlite3.Connection, book_id: str) -> int:
+    """Promote descriptive ``canonical_name`` cards whose aliases already contain a proper character name."""
+    from ..memory import repository as repo
+
+    promoted = 0
+    for c in conn.execute("SELECT * FROM characters WHERE book_id=?", (book_id,)).fetchall():
+        if not repo.is_descriptive_name(c["canonical_name"]):
+            continue
+        aliases = [a for a in json.loads(c["aliases_json"] or "[]")
+                   if a and not repo.is_descriptive_name(a) and not repo.placeholder_name(a)
+                   and not repo._HONORIFIC_SUFFIX_RE.search(a) and not a.startswith(("《", "「", "『"))]
+        if not aliases:
+            continue
+        ranked: list[tuple[tuple[int, int, int], str, str | None]] = []
+        for a in aliases:
+            g = conn.execute(f"SELECT target_term, category, form_type FROM glossary WHERE {SERIES_SCOPE} "
+                             "AND source_term=? ORDER BY verified DESC, id LIMIT 1", (book_id, a)).fetchone()
+            if g is None or g["category"] != "character":
+                continue
+            ft_rank = 0 if g["form_type"] in ("official", "full") else (1 if g["form_type"] == "short" else 2)
+            dot_rank = 0 if any(sep in a for sep in ("・", "･", "·")) else 1
+            ranked.append(((ft_rank, dot_rank, -len(a)), a, g["target_term"]))
+        if not ranked:
+            continue
+        ranked.sort(key=lambda x: x[0])
+        _, best, best_zh = ranked[0]
+        if repo.promote_character_name(conn, book_id, c["id"], best, new_zh=best_zh):
+            promoted += 1
+    return promoted
+
+
+def backfill_character_zh(conn: sqlite3.Connection, book_id: str) -> int:
+    """Fill missing ``display_name_zh`` on character cards from glossary, sibling cards, or address renderings."""
+    filled = 0
+    rows = conn.execute("SELECT id, canonical_name FROM characters WHERE book_id=? AND "
+                        "(display_name_zh IS NULL OR display_name_zh='')", (book_id,)).fetchall()
+    for r in rows:
+        ja = r["canonical_name"]
+        zh: str | None = None
+        g = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? "
+                         "AND target_term IS NOT NULL AND target_term!='' ORDER BY verified DESC, id LIMIT 1",
+                         (book_id, ja)).fetchone()
+        if g:
+            zh = str(g[0])
+        if not zh:
+            sib = conn.execute(f"SELECT display_name_zh FROM characters WHERE {SERIES_SCOPE} AND canonical_name=? "
+                               "AND display_name_zh IS NOT NULL AND display_name_zh!='' LIMIT 1",
+                               (book_id, ja)).fetchone()
+            if sib:
+                zh = str(sib[0])
+        if not zh:
+            ad = conn.execute(f"SELECT form_zh FROM address_terms WHERE {SERIES_SCOPE} AND addressee_id=? "
+                              "AND form_ja=? AND form_zh IS NOT NULL AND form_zh!='' ORDER BY uses DESC, id LIMIT 1",
+                              (book_id, r["id"], ja)).fetchone()
+            if ad:
+                zh = str(ad[0])
+        if zh:
+            conn.execute("UPDATE characters SET display_name_zh=?, updated_at=? WHERE id=?",
+                         (zh, utcnow(), r["id"]))
+            filled += 1
+    return filled
+
+
 def build_naming_payload(conn: sqlite3.Connection, book_id: str, *, definitions: bool = True) -> dict[str, Any]:
     """Names and address terms of this volume that have no decision yet, most used first; with ``definitions``, a
     name that is not a person's carries what the term means (ADR-069), as read through the whole book."""
     from ..memory.style import load_style, style_payload
 
+    promote_descriptive_cards(conn, book_id)
+    backfill_character_zh(conn, book_id)
     texts = _book_texts(conn, book_id)
     said = readings_of(conn, book_id)
     done = _proposed(conn, "name")
@@ -114,6 +179,33 @@ def build_naming_payload(conn: sqlite3.Connection, book_id: str, *, definitions:
         names.append({"ref": term, "ja": term, "zh": g["target_term"], "category": g["category"], "count": len(hits),
                       **({"same_entity_as": sib} if sib else {}),
                       **({"readings": said[term]} if said.get(term) else {}),
+                      "samples": [_excerpt(t, term) for _, t in spread[:2]],
+                      "_context": [{"at": o, "text": _excerpt(t, term, 70)} for o, t in spread]})
+    # Ensure character cards still lacking a Traditional Chinese display name (e.g. labelled / other-time cards)
+    # that participate in relations, facts, or utterances get proposed by naming.
+    from ..memory.repository import placeholder_name
+
+    seen_refs = {n["ref"] for n in names}
+    for c in conn.execute("SELECT id, canonical_name FROM characters WHERE book_id=? AND "
+                          "(display_name_zh IS NULL OR display_name_zh='')", (book_id,)).fetchall():
+        cid, term = c["id"], c["canonical_name"]
+        if not term or placeholder_name(term) or term in seen_refs or term in done:
+            continue
+        used = any(
+            conn.execute(sql, (cid, cid)).fetchone() is not None
+            for sql in (
+                "SELECT 1 FROM relations WHERE a_id=? OR b_id=? LIMIT 1",
+                "SELECT 1 FROM relation_notes WHERE a_id=? OR b_id=? LIMIT 1",
+                "SELECT 1 FROM facts WHERE subject=? OR object_ref=? LIMIT 1",
+            )
+        ) or conn.execute("SELECT 1 FROM utterances WHERE speaker_id_nullable=? LIMIT 1", (cid,)).fetchone() is not None
+        if not used:
+            continue
+        pat = term_pattern(term)
+        hits = [(o, raw) for o, t, raw in texts if pat.search(t)]
+        spread = hits if len(hits) <= 3 else [hits[i * (len(hits) - 1) // 2] for i in range(3)]
+        seen_refs.add(term)
+        names.append({"ref": term, "ja": term, "zh": None, "category": "character", "count": len(hits) or 1,
                       "samples": [_excerpt(t, term) for _, t in spread[:2]],
                       "_context": [{"at": o, "text": _excerpt(t, term, 70)} for o, t in spread]})
     names.sort(key=lambda n: -n["count"])
@@ -253,6 +345,8 @@ def apply_naming(conn: sqlite3.Connection, book_id: str, payload: dict[str, Any]
              json.dumps(src["_context"], ensure_ascii=False)))
         stats["pending"] += 1
     stats["pending"] += flag_collisions(conn, book_id)
+    promote_descriptive_cards(conn, book_id)
+    backfill_character_zh(conn, book_id)
     return stats
 
 
@@ -375,7 +469,11 @@ def _sync_address(conn: sqlite3.Connection, book_id: str, term: str, old_zh: str
 def _set_name(conn: sqlite3.Connection, book_id: str, term: str, zh: str, *, human: bool = False) -> None:
     """Change a glossary rendering (never one a human or official edition set unless ``human``) and the character's display name."""
     g = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?", (book_id, term)).fetchone()
-    if g is None or (not human and (g["verified"] or g["origin"] in ("user", "official"))):
+    if g is None:
+        conn.execute(f"UPDATE characters SET display_name_zh=?, updated_at=? WHERE {SERIES_SCOPE} AND canonical_name=? "
+                     "AND (display_name_zh IS NULL OR display_name_zh='' OR ?)", (zh, utcnow(), book_id, term, int(human)))
+        return
+    if not human and (g["verified"] or g["origin"] in ("user", "official")):
         return
     _set_full_names(conn, book_id, term, g["target_term"], zh)
     if human:
@@ -422,6 +520,7 @@ def auto_settle(conn: sqlite3.Connection, book_id: str) -> dict[str, int]:
                 stats["alternative"] += 1
                 continue
         stats["kept"] += 1  # in use already; stays listed as open for a later look
+    backfill_character_zh(conn, book_id)
     return stats
 
 

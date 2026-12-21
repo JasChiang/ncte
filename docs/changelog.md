@@ -1484,3 +1484,11 @@ open workspace/eval/<timestamp>/report.html
   - `agent/tasks.py`：新增 `TaskQueue.release_claims()` 釋放未完成任務殘留的認領鎖，避免逾時或錯誤 session 卡住 30 分鐘。
   - `agent/agy_driver.py`：辨識 fatal（登入／指令錯誤立即停止）、quota（查 `agy -p /quota` 計算等待秒數並可中斷地自動續跑，不計入 `empty_runs`／重試次數）與 transient（退避重試 `30/60/120` 秒）。
   - `cli_agent.py`：`ncte agent agy` 新增 `--resume` 續跑既有工作區 run。
+- 角色卡與親屬稱謂通用修正（2026-12-21）：
+  - `memory/repository.py`、`analysis/memory_update.py`、`analysis/naming.py`：
+    - 新增 `is_descriptive_name()` 與防劇透的 `promote_character_name()`／`promote_descriptive_cards()`：當初登場用外貌／身分描述句建卡、後文連結到正式人名時，將 `canonical_name` 升格為正式人名並把原描述保留於 `aliases`（透過 `hold_forms`／`note_forms` 確保揭露前仍只顯示原描述）。
+    - `unconfirmed_card()` 繼承既有術語表／同名卡的 `display_name_zh`；`naming.py` 新增 `backfill_character_zh()`，並將仍缺中文名且實際參與關係／事實／台詞的卡片納入 `naming` 提案，`_set_name()` 即使沒有術語表列也補寫 `characters.display_name_zh`。
+    - `apply_memory_update()` 對已存在之 `・` 分隔全名角色卡的單一姓氏／組成片段不再另建孤立角色卡（仍寫入術語表）。
+  - `prompts/memory_update/v1.md`：補充家族姓氏標 `organization`/`term`、過場無名路人不需建卡。
+  - `prompts/relations/v1.md`：補充日文「伯母／叔母」「伯父／叔父」不區分父系母系，母親側須譯為「阿姨／姨母」或「舅舅」。
+  - 測試：新增 `tests/unit/test_character_cards.py`。
