@@ -207,8 +207,9 @@ def build_naming_payload(conn: sqlite3.Connection, book_id: str, *, definitions:
         seen_refs.add(term)
         names.append({"ref": term, "ja": term, "zh": None, "category": "character", "count": len(hits) or 1,
                       "samples": [_excerpt(t, term) for _, t in spread[:2]],
-                      "_context": [{"at": o, "text": _excerpt(t, term, 70)} for o, t in spread]})
-    names.sort(key=lambda n: -n["count"])
+                      "_context": [{"at": o, "text": _excerpt(t, term, 70)} for o, t in spread],
+                      "_priority": True})
+    names.sort(key=lambda n: (not n.get("_priority"), -n["count"]))
     # what the book's terms mean, as read through the whole book (ADR-069): naming reads the whole book too
     from ..memory.terms import definitions_shown
 

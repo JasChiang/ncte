@@ -1492,3 +1492,4 @@ open workspace/eval/<timestamp>/report.html
   - `prompts/memory_update/v1.md`：補充家族姓氏標 `organization`/`term`、過場無名路人不需建卡。
   - `prompts/relations/v1.md`：補充日文「伯母／叔母」「伯父／叔父」不區分父系母系，母親側須譯為「阿姨／姨母」或「舅舅」。
   - 測試：新增 `tests/unit/test_character_cards.py`。
+  - 盲測後補丁：`analysis/naming.py` 將缺中文名的活躍角色卡標記 `_priority` 排在 `MAX_NAMES`（80）截斷之前（`model_view` 會濾掉 `_` 鍵），避免低頻前世卡因 `count=1` 被截掉而維持 `display_name_zh=None`。

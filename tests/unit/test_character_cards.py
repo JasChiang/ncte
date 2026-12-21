@@ -169,3 +169,38 @@ def test_memory_update_skips_surname_component_character_card(tmp_path: Path):
     # Glossary still records the surname rendering
     assert conn.execute("SELECT target_term FROM glossary WHERE book_id='b1' AND source_term='ヴァイス'").fetchone()[0] == "維斯"
     conn.close()
+
+
+def test_missing_zh_character_card_survives_max_names_cap(tmp_path: Path):
+    from ncte.analysis.naming import MAX_NAMES
+
+    conn = _setup_db(tmp_path)
+    # Create > MAX_NAMES glossary entries that all occur repeatedly in text
+    big_text = " ".join(f"用語{i:03d}" for i in range(MAX_NAMES + 5))
+    conn.execute(
+        "INSERT INTO units(id, book_id, resource_id, resource_href, spine_index, ordinal, xpath, kind, source_text, "
+        "plain_text, inline_map_json, ruby_count, translatable, source_hash, scene_id) "
+        "VALUES ('u4', 'b1', 'r1', 'ch1.xhtml', 0, 4, '/p[4]', 'text', ?, ?, '{}', 0, 1, 'h4', 's1'), "
+        "('u5', 'b1', 'r1', 'ch1.xhtml', 0, 5, '/p[5]', 'text', ?, ?, '{}', 0, 1, 'h5', 's1')",
+        (big_text, big_text, big_text, big_text),
+    )
+    for i in range(MAX_NAMES + 5):
+        term = f"用語{i:03d}"
+        repo.ensure_glossary(conn, "b1", term, f"名詞{i:03d}", category="term", origin="memory_update", first_unit_id="u4")
+
+    cid_other, _ = repo.upsert_character(
+        conn, "b1", "星野ミナ", name_zh="星野米娜", aliases=[], unit_id="u1", ordinal=1, origin="scene_analysis"
+    )
+    cid_mom, _ = repo.unconfirmed_card(
+        conn, "b1", "実の母親", aliases=[], may_be=[], unit_id="u2", ordinal=2, is_group=False,
+        origin="scene_analysis", key="k_mom", period="前世",
+    )
+    conn.execute(
+        "INSERT INTO relations(book_id, a_id, b_id, relation_zh, a_is, b_is, kind, certainty, since_ordinal, "
+        "fact_ids_json, reason, origin, created_at) VALUES ('b1', ?, ?, '前世母女', '母親', '女兒', 'identity', 'explicit', 2, '[]', 'r', 'llm', '2026-01-01')",
+        (cid_mom, cid_other),
+    )
+    payload = build_naming_payload(conn, "b1", definitions=False)
+    assert len(payload["names"]) <= MAX_NAMES
+    assert any(n["ja"] == "実の母親" and n["category"] == "character" for n in payload["names"])
+    conn.close()
