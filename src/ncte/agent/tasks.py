@@ -15,6 +15,7 @@ Layout under ``<workspace>/agent/``::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,38 @@ def strip_fence(text: str) -> str:
     return m.group(1) if m else text.strip()
 
 
+_PH_OPEN_RE = re.compile(r"⟦(\d+)(/?)⟧")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _extract_scene_id(user_text: str) -> str | None:
+    try:
+        data = json.loads(user_text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sid = data.get("scene_id")
+    if isinstance(sid, str) and sid:
+        return sid
+    scene = data.get("scene")
+    if isinstance(scene, dict) and isinstance(scene.get("scene_id"), str) and scene["scene_id"]:
+        return scene["scene_id"]
+    return None
+
+
+def _inline_map_from_source(source: str) -> dict[int, Any]:
+    """Reconstruct minimal ``InlineSpec`` entries from placeholder tokens inside ``source`` for draft QA."""
+    from ..epub.units import InlineSpec
+
+    out: dict[int, Any] = {}
+    for m in _PH_OPEN_RE.finditer(source):
+        n = int(m.group(1))
+        if n not in out:
+            out[n] = InlineSpec(n=n, kind="element", tag="span", attrib={}, void=bool(m.group(2)), parent=0)
+    return out
+
+
 @dataclass
 class Task:
     id: str
@@ -51,17 +84,40 @@ class Task:
     id_codes: dict[str, str]
     created: float
     effort: str | None = None  # the step's reasoning level (ncte's per-step setting), None = the model's default
+    scene_id: str | None = None
+    rules_file: str | None = None
+    input_file: str | None = None
+    schema_file: str | None = None
 
     def for_agent(self) -> dict[str, Any]:
         """What the agent needs to answer (no internal ids)."""
         return {"task_id": self.id, "stage": self.stage, "effort": self.effort, "instructions": self.instructions,
                 "input": self.input, "output_schema": self.schema}
 
+    def for_agent_files(self) -> dict[str, Any]:
+        """Compact file-backed task pointer so native agents read rules/input via ``read_file`` (ADR-119)."""
+        out: dict[str, Any] = {
+            "task_id": self.id,
+            "stage": self.stage,
+            "scene_id": self.scene_id,
+            "effort": self.effort,
+            "rules_file": self.rules_file,
+            "input_file": self.input_file,
+            "schema_file": self.schema_file,
+        }
+        try:
+            data = json.loads(self.input)
+            if isinstance(data, dict) and isinstance(data.get("units"), list):
+                out["unit_count"] = len(data["units"])
+        except (ValueError, TypeError):
+            pass
+        return out
+
 
 class TaskQueue:
     def __init__(self, workspace: str | Path):
         self.root = Path(workspace).expanduser().resolve() / "agent"
-        for d in ("ids", "tasks", "claims", "answers", "work"):
+        for d in ("ids", "tasks", "claims", "answers", "work", "rules"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------ engine side
@@ -70,9 +126,27 @@ class TaskQueue:
         tid = self._new_id()
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         user = "\n".join(m["content"] for m in messages if m["role"] == "user")
+        scene_id = _extract_scene_id(user)
+        safe_stage = _SAFE_NAME_RE.sub("_", stage).strip("_") or "task"
+        rules_hash = hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        rules_path = self.root / "rules" / f"{safe_stage}_{rules_hash}.md"
+        if not rules_path.exists():
+            _write(rules_path, system)
+        input_path = self.root / "work" / f"{tid}.input.json"
+        try:
+            pretty_input = json.dumps(json.loads(user), ensure_ascii=False, indent=2)
+        except (ValueError, TypeError):
+            pretty_input = user
+        _write(input_path, pretty_input)
+        schema_path: Path | None = None
+        if schema is not None:
+            schema_path = self.root / "work" / f"{tid}.schema.json"
+            _write(schema_path, json.dumps(schema, ensure_ascii=False, indent=2))
         _write(self.root / "tasks" / f"{tid}.json", json.dumps(
             {"id": tid, "stage": stage, "model": model, "instructions": system, "input": user, "schema": schema,
-             "id_codes": id_codes, "created": time.time(), "effort": effort}, ensure_ascii=False))
+             "id_codes": id_codes, "created": time.time(), "effort": effort, "scene_id": scene_id,
+             "rules_file": str(rules_path), "input_file": str(input_path),
+             "schema_file": str(schema_path) if schema_path else None}, ensure_ascii=False))
         return tid
 
     def _new_id(self) -> str:
@@ -105,16 +179,45 @@ class TaskQueue:
     def load(self, tid: str) -> Task:
         d = json.loads((self.root / "tasks" / f"{tid}.json").read_text(encoding="utf-8"))
         return Task(d["id"], d["stage"], d["instructions"], d["input"], d.get("schema"), d.get("model", ""),
-                    d.get("id_codes") or {}, d.get("created", 0.0), d.get("effort"))
+                    d.get("id_codes") or {}, d.get("created", 0.0), d.get("effort"),
+                    d.get("scene_id"), d.get("rules_file"), d.get("input_file"), d.get("schema_file"))
 
     def open_tasks(self) -> list[str]:
         """Tasks with no answer yet, oldest first."""
         answered = {p.stem for p in (self.root / "answers").glob("*.json")}
         return sorted(p.stem for p in (self.root / "tasks").glob("*.json") if p.stem not in answered)
 
-    def claim_next(self, *, now: float | None = None) -> Task | None:
+    def _is_claimed(self, tid: str, now: float) -> bool:
+        claim = self.root / "claims" / tid
+        if not claim.exists():
+            return False
+        try:
+            taken = float(claim.read_text() or 0)
+        except (OSError, ValueError):
+            taken = 0.0
+        return (now - taken) < RECLAIM_SECONDS
+
+    def peek_next(self, *, now: float | None = None) -> Task | None:
+        """Return the next open, unclaimed task without creating a claim file (ADR-119)."""
         now = time.time() if now is None else now
         for tid in self.open_tasks():
+            if not self._is_claimed(tid, now):
+                return self.load(tid)
+        return None
+
+    def claim_next(self, *, now: float | None = None, phase: str | None = None,
+                   scene_id: str | None = None) -> Task | None:
+        now = time.time() if now is None else now
+        for tid in self.open_tasks():
+            if phase is not None or scene_id is not None:
+                cand = self.load(tid)
+                if phase is not None:
+                    from .agy_driver import phase_of
+
+                    if phase_of(cand.stage) != phase:
+                        continue
+                if scene_id is not None and cand.scene_id != scene_id:
+                    continue
             claim = self.root / "claims" / tid
             try:
                 fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -130,6 +233,80 @@ class TaskQueue:
                 claim.write_text(str(now))  # an abandoned claim
             return self.load(tid)
         return None
+
+    def check_draft(self, tid: str, text: str) -> dict[str, Any]:
+        """Validate a draft answer (JSON, schema, unit_id alignment & programmatic QA) without recording it (ADR-119)."""
+        from ..llm.schemas import output_model
+        from ..qa.rules import check_translation
+
+        schema_errors: list[str] = []
+        alignment_errors: list[str] = []
+        qa_findings: list[dict[str, Any]] = []
+        if not (self.root / "tasks" / f"{tid}.json").exists():
+            return {"ok": False, "schema_errors": [f"no task {tid}"], "alignment_errors": [], "qa_findings": []}
+        task = self.load(tid)
+        body = strip_fence(text)
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "schema_errors": [f"not valid JSON: {exc}"], "alignment_errors": [], "qa_findings": []}
+        try:
+            asked = json.loads(task.input)
+        except (ValueError, TypeError):
+            asked = None
+        model = output_model(task.stage, asked)
+        if model is not None:
+            try:
+                model.model_validate(data)
+            except Exception as exc:
+                schema_errors.append(str(exc)[:2000])
+                return {"ok": False, "schema_errors": schema_errors, "alignment_errors": [], "qa_findings": []}
+
+        if task.stage.split(":", 1)[0] == "translate" and isinstance(asked, dict) and isinstance(data, dict):
+            units = [u for u in (asked.get("units") or []) if isinstance(u, dict) and "unit_id" in u]
+            expected = {str(u["unit_id"]): str(u.get("source") or "") for u in units}
+            raw_tr = data.get("translations")
+            tr_list = raw_tr if isinstance(raw_tr, list) else []
+            seen: dict[str, str] = {}
+            for item in tr_list:
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get("unit_id") or "")
+                if uid in seen:
+                    alignment_errors.append(f"duplicate unit_id: {uid}")
+                else:
+                    seen[uid] = str(item.get("translated_text") or "")
+            missing = sorted(set(expected) - set(seen))
+            extra = sorted(set(seen) - set(expected))
+            if missing:
+                alignment_errors.append(f"missing unit_id(s): {', '.join(missing)}")
+            if extra:
+                alignment_errors.append(f"unexpected unit_id(s): {', '.join(extra)}")
+            glossary = asked.get("glossary") or []
+            for uid, src in expected.items():
+                if uid not in seen:
+                    continue
+                findings = check_translation(
+                    unit_id=uid,
+                    kind="text",
+                    source_text=src,
+                    plain_text=src,
+                    inline_map=_inline_map_from_source(src),
+                    ruby_count=src.count("《"),
+                    text=seen[uid],
+                    glossary=glossary,
+                )
+                for f in findings:
+                    qa_findings.append({"unit_id": f.unit_id, "type": f.type, "severity": f.severity,
+                                        "evidence": f.evidence})
+
+        blocking = any(f["severity"] in ("error", "high") for f in qa_findings)
+        return {
+            "ok": not schema_errors and not alignment_errors and not blocking,
+            "schema_errors": schema_errors,
+            "alignment_errors": alignment_errors,
+            "qa_findings": qa_findings,
+        }
 
     def submit(self, tid: str, text: str) -> list[str]:
         """Check the answer against the stage's schema; write it only when it passes. Returns the problems found

@@ -132,7 +132,8 @@ def test_gui_agy_agent_runs_phase_sessions_and_pauses_cleanly(tmp_path, monkeypa
     phases_seen: list[str] = []
     fake_model = FakeLLM(models=["agent/gemini-4-hydrogen-medium"], responders=RESPONDERS)
 
-    def fake_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event, cwd=None):
+    def fake_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
+                     scene_id=None, cwd=None):
         phases_seen.append(phase)
         q = TaskQueue(workspace)
         done = 0
@@ -191,7 +192,8 @@ def test_gui_agy_agent_pause_interrupts_cleanly(tmp_path, monkeypatch, fixtures)
                         lambda: {"agy": "/usr/local/bin/agy", "mcp": True, "ready": True})
     entered = threading.Event()
 
-    def blocking_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event, cwd=None):
+    def blocking_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
+                         scene_id=None, cwd=None):
         entered.set()
         stop.wait(10)
         return {"status": "INTERRUPTED"}

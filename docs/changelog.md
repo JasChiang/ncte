@@ -1467,3 +1467,15 @@ open workspace/eval/<timestamp>/report.html
   - 設定頁新增 `Antigravity Translation Agent（agy + MCP）` 連線方式、MCP 註冊狀態檢查與模型選單（`POST /api/settings/agy-model`）。
   - 總覽頁新增「只讀建立系列記憶（不翻譯）」按鈕、只讀完成後的「開始翻譯這本」入口，以及「官方中文版對齊（半代理系列）」折疊卡片（上傳對齊 `POST /api/book/<id>/official/import`、狀態查詢 `GET /api/book/<id>/official`、抽取官方譯名 `POST /api/book/<id>/official/extract`）。
 - 測試：`tests/integration/test_gui_agy_official.py`（5 個測試案例，全部離線通過；涵蓋設定切換、舊 `agy` 拒絕、按階段驅動只讀與完整翻譯、暫停中斷、官方版上傳對齊與抽取）。
+
+## ADR-119 `agy_agent` 檔案化任務、階段／場景精準邊界與交卷前程式 QA 自檢（2026-12-21）
+- 範圍僅限 `src/ncte/agent/` 與對應文件／測試，**不影響** `claude`、`codex`、`gemini`、`openrouter`、`fal`、`local` 等任何其他 provider。
+- 檔案化任務與規則去重（`agent/tasks.py`）：`TaskQueue.put` 將去重規則寫入 `agent/rules/<stage>_<sha12>.md`，輸入與 schema 寫入 `agent/work/<tid>.input.json`／`.schema.json`；`ncte_next_task(..., compact=True)` 只回傳檔案路徑與摘要（`Task.for_agent_files()`），由 `agy` 以原生 `read_file` 讀取。
+- 精準階段／場景邊界（`agent/tasks.py`、`agent/mcp_server.py`、`agent/agy_driver.py`）：`Task` 解析 `scene_id`；`ncte_next_task` 新增 `phase`／`scene_id` 過濾與 `peek_next()`，遇不同階段或場景時不建立 claim 並立刻回傳 `phase_done: True`、`next_phase`、`next_scene_id`。
+- 交卷前自檢（`agent/tasks.py`、`agent/mcp_server.py`）：新增 `TaskQueue.check_draft` 與 MCP 工具 `ncte_check_draft`，檢查 JSON、Pydantic schema、`unit_id` 對齊與 `qa.rules.check_translation`（不消耗答案檔）。
+- 文件與測試：更新 `.agents/skills/ncte-translate/SKILL.md`、`skills/ncte-translate/SKILL.md`、`docs/decisions.md`（ADR-119）；`tests/integration/test_agent.py` 新增檔案化去重、`phase_done` 不認領、`ncte_check_draft` 驗證。全套通過：`1,068 passed, 2 skipped`（非 GUI 1,040 + GUI 28）；`ruff`、`mypy`（108 source files）通過。
+- 實機試翻（`agy 1.6.1`、`gemini-4-hydrogen-medium`，`ncte agent agy tests/fixtures/basic.epub -w workspace/exp/agy-adr119-trial --model gemini-4-hydrogen-medium --limit-units 4`）：
+  - 4 個乾淨獨立的階段／場景 session 完成 16/16 題：`read`（3 題）→ `post_read`（9 題）→ `translate / s_000_01`（1 題，4/4 ok）→ `check`（3 題），全部 `status=SUCCESS`。
+  - 耗時 3 分 14 秒（4 次獨立啟動；單題無錯誤、無重試）；去重規則檔共寫入 `agent/rules/` 15 份。
+  - Antigravity Gemini 額度（含同時段本對話，僅供參考）：週剩餘 `85.14% → 84.95%`（`-0.19%`；ADR-117 單 session 為 `-1.48%`）、5 小時剩餘 `87.88% → 86.18%`（`-1.70%`）。
+  - 驗證：`ncte validate --original tests/fixtures/basic.epub` OK、EPUBCheck 5.4.0 通過（0 error / 0 warning），`needs_review: 0`、`rebuild_errors: 0`。

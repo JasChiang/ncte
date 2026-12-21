@@ -166,3 +166,58 @@ def test_the_task_file_says_how_to_answer_once(tmp_path: Path):
     text = Path(json.loads(out.output)["file"]).read_text(encoding="utf-8")
     assert text.count(COMPACT_JSON.strip()) == 1
     assert text.count("code fence") == 1 and "no prose" not in text  # only COMPACT_JSON says it
+
+
+def test_file_backed_tasks_phase_boundary_and_check_draft(tmp_path: Path, monkeypatch):
+    pytest.importorskip("mcp")
+    from ncte.agent import mcp_server
+
+    q = TaskQueue(tmp_path)
+    src = "⟦1⟧ミナ⟦/1⟧は笑った。"
+    inp1 = json.dumps({"scene_id": "s_000_01", "units": [{"unit_id": "u1", "source": src}],
+                       "glossary": [{"source_term": "ミナ", "target_term": "米娜", "verified": True}]},
+                      ensure_ascii=False)
+    inp2 = json.dumps({"scene_id": "s_000_02", "units": [{"unit_id": "u2", "source": "「行くぞ」"}]},
+                      ensure_ascii=False)
+    t1 = q.put(stage="translate", model="agent/model",
+               messages=[{"role": "system", "content": "翻譯規則A"}, {"role": "user", "content": inp1}],
+               schema={"type": "object"}, id_codes={})
+    t2 = q.put(stage="translate", model="agent/model",
+               messages=[{"role": "system", "content": "翻譯規則A"}, {"role": "user", "content": inp2}],
+               schema={"type": "object"}, id_codes={})
+
+    # Same system prompt is deduplicated into one rules file
+    a, b = q.load(t1), q.load(t2)
+    assert a.rules_file == b.rules_file and Path(a.rules_file).is_file()
+    assert a.scene_id == "s_000_01" and b.scene_id == "s_000_02"
+    assert Path(a.input_file).is_file() and Path(a.schema_file).is_file()
+
+    # Phase/scene filter returns phase_done without claiming the wrong task
+    monkeypatch.setattr(runner, "status", lambda ws: {"status": "running", "engine_alive": True})
+    miss = mcp_server.ncte_next_task(str(tmp_path), wait_seconds=0, compact=True, phase="translate", scene_id="s_000_02")
+    assert miss["task_id"] is None and miss["phase_done"] is True
+    assert miss["next_phase"] == "translate" and miss["next_scene_id"] == "s_000_01"
+    assert not (q.root / "claims" / t1).exists()
+
+    got = mcp_server.ncte_next_task(str(tmp_path), wait_seconds=0, compact=True, phase="translate", scene_id="s_000_01")
+    assert got["task_id"] == t1 and got["unit_count"] == 1 and "instructions" not in got
+    assert got["rules_file"] == a.rules_file
+
+    # ncte_check_draft catches bad JSON, missing unit_id, placeholder error, simplified glyph & glossary mismatch
+    assert not mcp_server.ncte_check_draft(str(tmp_path), t1, "oops")["ok"]
+    miss_u = mcp_server.ncte_check_draft(str(tmp_path), t1, json.dumps({"translations": []}))
+    assert not miss_u["ok"] and miss_u["alignment_errors"]
+    bad_qa = mcp_server.ncte_check_draft(str(tmp_path), t1, json.dumps(
+        {"translations": [{"unit_id": "u1", "translated_text": "米奈笑了。"}]}))
+    assert not bad_qa["ok"]
+    types = {f["type"] for f in bad_qa["qa_findings"]}
+    assert "placeholder_error" in types and "glossary_mismatch" in types
+    simp = mcp_server.ncte_check_draft(str(tmp_path), t1, json.dumps(
+        {"translations": [{"unit_id": "u1", "translated_text": "⟦1⟧米娜⟦/1⟧们笑了。"}]}))
+    assert not simp["ok"] and any(f["type"] == "non_taiwan_glyph" for f in simp["qa_findings"])
+
+    # Valid draft passes and does NOT record an answer
+    ok = mcp_server.ncte_check_draft(str(tmp_path), t1, json.dumps(
+        {"translations": [{"unit_id": "u1", "translated_text": "⟦1⟧米娜⟦/1⟧笑了。"}]}))
+    assert ok["ok"] is True and ok["schema_errors"] == [] and ok["alignment_errors"] == []
+    assert not (q.root / "answers" / f"{t1}.json").exists()

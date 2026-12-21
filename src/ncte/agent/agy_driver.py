@@ -87,33 +87,48 @@ def agy_agent_status() -> dict[str, Any]:
     return {"agy": exe, "mcp": mcp_ok, "ready": bool(exe) and (mcp_ok is not False)}
 
 
-def session_prompt(workspace: Path, phase: str, *, max_tasks: int = MAX_TASKS_PER_SESSION) -> str:
-    """Concise prompt instructing unmodified ``agy`` to act as a phase-scoped Translation Agent via ``ncte`` MCP."""
+def session_prompt(workspace: Path, phase: str, *, scene_id: str | None = None,
+                   max_tasks: int = MAX_TASKS_PER_SESSION) -> str:
+    """Concise prompt instructing unmodified ``agy`` to act as a phase/scene-scoped Translation Agent (ADR-119)."""
     ws = str(workspace.resolve())
     label = _PHASE_LABEL.get(phase, phase)
+    scope = f"phase `{phase}`" + (f", scene `{scene_id}`" if scene_id else "")
+    next_args = f'workspace="{ws}", wait_seconds=5.0, compact=True, phase="{phase}"'
+    if scene_id:
+        next_args += f', scene_id="{scene_id}"'
+    qa_step = (
+        "   - For `translate` tasks, call `ncte_check_draft(workspace=\"" + ws + "\", task_id=..., output=...)` "
+        "before submitting; fix any `schema_errors`, `alignment_errors`, or `error`/`high` QA findings first.\n"
+        if phase == "translate" else ""
+    )
     return (
-        f"You are NCTE's Translation Agent working on phase `{phase}` ({label}) in workspace `{ws}`.\n"
-        "Follow the `ncte-translate` skill and use the `ncte` MCP tools (`ncte_next_task`, `ncte_submit`, `ncte_status`):\n"
+        f"You are NCTE's Translation Agent working on {scope} ({label}) in workspace `{ws}`.\n"
+        "Follow the `ncte-translate` skill and use the `ncte` MCP tools (`ncte_next_task`, `ncte_check_draft`, "
+        "`ncte_submit`) together with your native `read_file` tool:\n"
         f"1. Loop up to {max_tasks} tasks in this session:\n"
-        f"   - Call `ncte_next_task(workspace=\"{ws}\", wait_seconds=5.0)`.\n"
-        "   - If `task_id` is null and `engine_alive` is false, or `run_status` is no longer running, stop immediately.\n"
-        "   - Read `instructions`, `input`, and `output_schema` carefully. Answer ONLY from the provided input "
-        "(never leak spoilers or invent facts) with ONE valid JSON object matching `output_schema`.\n"
+        f"   - Call `ncte_next_task({next_args})`.\n"
+        "   - If `phase_done` is true, or if `task_id` is null and `engine_alive` is false, stop immediately.\n"
+        "   - Read `rules_file` with `read_file` (you do NOT need to re-read the exact same `rules_file` path "
+        "twice in this session), and read `input_file` and `schema_file` with `read_file`.\n"
+        "   - Answer ONLY from the provided input (never leak spoilers or invent facts) with ONE valid JSON object "
+        "matching the schema.\n"
+        f"{qa_step}"
         f"   - Call `ncte_submit(workspace=\"{ws}\", task_id=..., output=...)`; if `accepted` is false, fix every "
         "listed problem and resubmit.\n"
-        "2. Stop cleanly once you finish this phase's tasks, reach the session cap, or the run completes. "
-        "Do not call `ncte_export` unless asked; summarize how many tasks you submitted."
+        "2. Stop cleanly once this scope is done, you hit the cap, or the run completes. "
+        "Do not call `ncte_export`; briefly summarize how many tasks you submitted."
     )
 
 
-def run_agy_session(workspace: Path, *, model: str, phase: str, binary: str | None = None,
-                    max_tasks: int = MAX_TASKS_PER_SESSION, timeout: int = SESSION_TIMEOUT_SECONDS,
-                    stop: threading.Event | None = None, cwd: Path | None = None) -> dict[str, Any]:
+def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | None = None,
+                    binary: str | None = None, max_tasks: int = MAX_TASKS_PER_SESSION,
+                    timeout: int = SESSION_TIMEOUT_SECONDS, stop: threading.Event | None = None,
+                    cwd: Path | None = None) -> dict[str, Any]:
     """Launch ONE unmodified ``agy -p`` Translation Agent session and wait for it (respecting ``stop``)."""
     exe = binary or agy_binary()
     if not exe:
         raise NCTEError("找不到 agy 指令；請先安裝並登入 Antigravity CLI。")
-    prompt = session_prompt(workspace, phase, max_tasks=max_tasks)
+    prompt = session_prompt(workspace, phase, scene_id=scene_id, max_tasks=max_tasks)
     args = [exe, "--model", model, "--dangerously-skip-permissions",
             "--print-timeout", f"{max(60, timeout)}s", "--output-format", "json", "-p", prompt]
     work_dir = str((cwd or Path.cwd()).resolve())
@@ -159,10 +174,13 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
             continue
         first = q.load(pending[0])
         phase = phase_of(first.stage)
+        scene_id = first.scene_id if phase in ("read", "translate") else None
         answered_before = len(list((q.root / "answers").glob("*.json")))
-        log(f"Antigravity Translation Agent（{model}）：啟動階段「{_PHASE_LABEL.get(phase, phase)}」工作對話…")
-        res = session_fn(ws_path, model=model, phase=phase, max_tasks=max_tasks_per_session, stop=stop, cwd=cwd)
-        sessions.append({"phase": phase, **res})
+        scope = f"「{_PHASE_LABEL.get(phase, phase)}」" + (f" / 場景 {scene_id}" if scene_id else "")
+        log(f"Antigravity Translation Agent（{model}）：啟動{scope}工作對話…")
+        res = session_fn(ws_path, model=model, phase=phase, scene_id=scene_id,
+                         max_tasks=max_tasks_per_session, stop=stop, cwd=cwd)
+        sessions.append({"phase": phase, "scene_id": scene_id, **res})
         answered_after = len(list((q.root / "answers").glob("*.json")))
         delta = answered_after - answered_before
         log(f"Antigravity Translation Agent：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")

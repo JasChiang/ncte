@@ -1100,3 +1100,10 @@
      - 總覽頁新增「只讀建立系列記憶（不翻譯）」按鈕（`POST /api/book/<id>/start` 帶 `{read_only: true}`）與只讀完成後的「開始翻譯這本」入口。
      - 總覽頁新增「官方中文版對齊（半代理系列）」折疊卡片，支援上傳並對齊官方繁中 EPUB（`POST /api/book/<id>/official/import`）、檢視狀態（`GET /api/book/<id>/official`）與抽取官方譯名／稱呼（`POST /api/book/<id>/official/extract`）。
 - 限制：在 GUI 中「從對齊段落抽取官方譯名與稱呼」若當前連線方式為 `agy_agent`，需暫切 API／Claude／Codex 來源或改用 CLI `ncte official extract`；單次 `agy_agent` session 仍由 `agy -p` 的 MCP 迴圈驅動，尚未改成讓 Agent 直接讀寫整章檔案（保留引擎的防劇透可見性與逐項驗證）。
+
+## ADR-119（2026-12-21）：`agy_agent` 檔案化任務、精準階段／場景邊界與交卷前程式 QA 自檢
+- 背景：ADR-118 已將 `agy_agent` 定位為保留官方完整 Agent 環境的 Translation Agent，但 `ncte_next_task` 每題仍內嵌 20–30 KB 規則與輸入、session 只靠題數上限切分、翻譯前也缺少無 LLM 成本的自檢工具。所有改動限定在 `src/ncte/agent/`，**不影響** `claude`、`codex`、`gemini`、`openrouter`、`fal`、`local` 等其他 provider。
+- 決定：
+  1. **檔案化任務與規則去重（`tasks.py`）**：`TaskQueue.put` 將相同雜湊的規則寫入 `agent/rules/<stage>_<sha12>.md`，並將輸入與 schema 寫入 `agent/work/<tid>.input.json`／`.schema.json`；`ncte_next_task(..., compact=True)` 只回傳檔案路徑與摘要（`Task.for_agent_files()`），由 `agy` 用原生 `read_file` 讀取（同一個 session 相同規則只需讀一次）。
+  2. **精準階段／場景邊界（`tasks.py`、`mcp_server.py`、`agy_driver.py`）**：`Task` 自動從輸入解析 `scene_id`；`ncte_next_task` 新增 `phase`／`scene_id` 參數，透過 `peek_next()` 檢查若下一個任務不屬於當前 `(phase, scene_id)` 則**不認領**並立刻回傳 `phase_done: True`、`next_phase`、`next_scene_id`，避免懸掛 claim 與跨場景上下文汙染。
+  3. **交卷前自檢（`ncte_check_draft`）**：新增 `TaskQueue.check_draft` 與 MCP 工具 `ncte_check_draft`，在正式 `ncte_submit` 前檢查 JSON、Pydantic schema、`unit_id` 對齊與 `qa.rules.check_translation`（placeholder、簡體／日文字形、引號、假名殘留、術語一致性等），不寫入答案檔；跨場景的 `proofread`/`fix_check` 仍維持在獨立的 `check` session 執行（ADR-055）。
