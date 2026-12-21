@@ -95,3 +95,27 @@ def test_switched_off_nothing_is_asked(conn, cfg, fixtures):
     assert not _stage(client, "false_friends")
     assert not conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND stage='false_friends'", (rid,)).fetchone()
     assert not conn.execute("SELECT 1 FROM glossary WHERE origin='model'").fetchone()
+
+
+def test_slash_suggestion_stores_single_primary_glossary_term(conn, cfg, fixtures):
+    from ncte.analysis import false_friends as ff
+    from ncte.llm.schemas import FalseFriendsOutput
+
+    book, _, _ = run_book(conn, cfg, fixtures["basic"], FakeLLM(responders=RESPONDERS), mode="context")
+    uid = conn.execute("SELECT id FROM units WHERE book_id=? AND translatable=1 LIMIT 1", (book.id,)).fetchone()[0]
+    w1 = {"ja": "港町", "zh": "港町", "count": 1, "hits": [{"unit_id": uid, "tid": 1, "ja": "港町", "zh": "港町"}]}
+    w2 = {"ja": "利用", "zh": "利用", "count": 1, "hits": [{"unit_id": uid, "tid": 1, "ja": "利用", "zh": "利用"}]}
+    parsed = FalseFriendsOutput.model_validate({
+        "words": [
+            {"ref": "w1", "verdict": "differs", "suggestion": "海港小鎮／港都", "reason": "日文借詞感", "evidence": ["e1"]},
+            {"ref": "w2", "verdict": "differs", "suggestion": "利用／使用", "reason": "多義", "evidence": ["e2"]},
+        ]
+    })
+    lk = {"_words": {"w1": w1, "w2": w2}, "_ev": {"e1": "港町", "e2": "利用"}}
+    stats, differs = ff.apply(conn, book.id, [(parsed, lk)])
+    assert stats["differs"] == 1 and stats["rejected"] == 1
+    g = conn.execute("SELECT target_term, note FROM glossary WHERE book_id=? AND source_term='港町'", (book.id,)).fetchone()
+    assert g["target_term"] == "海港小鎮"
+    assert "備選：海港小鎮／港都" in g["note"]
+    assert conn.execute("SELECT 1 FROM glossary WHERE book_id=? AND source_term='利用'", (book.id,)).fetchone() is None
+    assert len(differs) == 1 and differs[0]["ja"] == "港町"

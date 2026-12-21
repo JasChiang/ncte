@@ -371,7 +371,56 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
                      "((e.a_id=relations.a_id AND e.b_id=relations.b_id) OR (e.a_id=relations.b_id AND e.b_id=relations.a_id)))",
                      (book_id,))
         _collapse_descriptive_same_person(conn, book_id, stats)
+        _retire_superseded_group_relations(conn, book_id, stats)
     return n
+
+
+def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:
+    """End (or drop) a group relation once every member of that group has its own relation with the same partner."""
+    members_of: dict[str, set[str]] = {}
+    for g_id, m_id in conn.execute("SELECT group_id, member_id FROM group_members WHERE book_id=?", (book_id,)):
+        members_of.setdefault(str(g_id), set()).add(str(m_id))
+    if not members_of:
+        return 0
+    retired = 0
+    rows = conn.execute(
+        "SELECT rowid, a_id, b_id, kind, period, since_ordinal FROM relations "
+        "WHERE book_id=? AND origin='llm' AND until_ordinal IS NULL AND kind IN ('identity', 'feeling')",
+        (book_id,),
+    ).fetchall()
+    for r in rows:
+        a_is_grp = r["a_id"] in members_of
+        b_is_grp = r["b_id"] in members_of
+        if a_is_grp == b_is_grp:
+            continue
+        grp, other = (r["a_id"], r["b_id"]) if a_is_grp else (r["b_id"], r["a_id"])
+        members = [m for m in members_of[grp] if m != other]
+        if not members:
+            continue
+        per = r["period"] or ""
+        min_sinces: list[int] = []
+        complete = True
+        for m in members:
+            hit = conn.execute(
+                "SELECT MIN(since_ordinal) FROM relations "
+                "WHERE book_id=? AND until_ordinal IS NULL AND kind=? AND COALESCE(period, '')=? "
+                "AND ((a_id=? AND b_id=?) OR (a_id=? AND b_id=?))",
+                (book_id, r["kind"], per, m, other, other, m),
+            ).fetchone()
+            if hit is None or hit[0] is None:
+                complete = False
+                break
+            min_sinces.append(int(hit[0]))
+        if not complete:
+            continue
+        cut = max(min_sinces)
+        if cut > int(r["since_ordinal"]):
+            conn.execute("UPDATE relations SET until_ordinal=? WHERE rowid=?", (cut, r["rowid"]))
+        else:
+            conn.execute("DELETE FROM relations WHERE rowid=?", (r["rowid"],))
+        retired += 1
+        stats["group_relations_retired"] = stats.get("group_relations_retired", 0) + 1
+    return retired
 
 
 def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:

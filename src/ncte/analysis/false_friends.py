@@ -152,11 +152,15 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[FalseFrien
                     stats["same"] += 1
                     continue
                 zh = a.suggestion.strip()
-                if not zh or zh in (w["zh"], w["ja"]):
+                primary = re.split(r"[／/]", zh)[0].strip()
+                if not primary or primary in (w["zh"], w["ja"]):
                     stats["rejected"] += 1
                     continue
                 stats["differs"] += 1
-                if repo.note_false_friend(conn, book_id, w["ja"], zh, f"{NOTE}：{a.reason.strip()}"[:300],
+                note = f"{NOTE}：{a.reason.strip()}"
+                if zh != primary:
+                    note = f"{note}（備選：{zh}）"
+                if repo.note_false_friend(conn, book_id, w["ja"], primary, note[:300],
                                           first_unit_id=w["hits"][0]["unit_id"]):
                     stats["glossary"] += 1
                 differs.append({**w, "suggestion": zh, "reason": a.reason.strip()})

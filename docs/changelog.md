@@ -1496,3 +1496,6 @@ open workspace/eval/<timestamp>/report.html
   - 關係圖去雜訊（2026-12-21）：
     - `analysis/relations.py`：新增 `_collapse_descriptive_same_person()`，在 `apply()` 內將「0 台詞的外貌／身分描述卡」與其明確 `same_person` 連結的真名卡防劇透自動合併（保留原描述於 `aliases` 與揭露前可見性，並清除自連邊）；若舊卡有台詞（雙身分活躍角色）則不自動合併。
     - `memory/repository.py`、`reports/codex.py`、`cli_memory.py`：新增 `is_generic_extra_name()`，`build_relations()` 預設隱藏「無關聯且台詞少於 2 句」的無名龍套／群體節點並回報 `hidden_extras`；`ncte relations` 新增 `--include-extras` 可顯示全部節點。
+  - 群體關係收斂與同形詞防呆（2026-12-21）：
+    - `analysis/relations.py`：新增 `_retire_superseded_group_relations()`，當群體的每位成員都已有與同一對象的個別同類（`identity`/`feeling`、同時期）關係時，在該時點收束（或刪除）原本的群體關係（揭露前仍保留，防劇透），讓關係圖自動隱藏多餘的群體節點。
+    - `prompts/false_friends/v1.md`、`analysis/false_friends.py`：明確要求多義常用詞（僅少數搭配帶日文腔）回 `same` 避免全書強迫替換，且 `suggestion` 僅填單一具體譯詞（禁用斜線並列）；程式端亦防呆取斜線前第一選項寫入術語表（備選記入 `note`），主譯詞等同原詞時退回。

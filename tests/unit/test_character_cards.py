@@ -315,3 +315,80 @@ def test_build_relations_hides_unrelated_nameless_extras_by_default(tmp_path: Pa
     assert {cid_extra, cid_crowd} <= ids_all
     assert rel_all["hidden_extras"] == 0
     conn.close()
+
+
+def test_relations_apply_retires_superseded_group_relation(tmp_path: Path):
+    from ncte.analysis import relations
+    from ncte.reports.codex import build_relations
+
+    conn = _setup_db(tmp_path)
+    conn.execute(
+        "INSERT INTO units(id, book_id, resource_id, resource_href, spine_index, ordinal, xpath, kind, source_text, "
+        "plain_text, inline_map_json, ruby_count, translatable, source_hash, scene_id) "
+        "VALUES ('u10', 'b1', 'r1', 'ch1.xhtml', 0, 10, '/p[10]', 'text', '領主と従者たち。', '領主と従者たち。', '{}', 0, 1, 'h10', 's1'), "
+        "('u20', 'b1', 'r1', 'ch1.xhtml', 0, 20, '/p[20]', 'text', 'ケンとタロウ。', 'ケンとタロウ。', '{}', 0, 1, 'h20', 's1')"
+    )
+    cid_boss, _ = repo.upsert_character(conn, "b1", "領主", name_zh="領主", aliases=[], unit_id="u10", ordinal=10, origin="scene_analysis")
+    cid_grp, _ = repo.upsert_character(conn, "b1", "従者たち", name_zh="隨從們", aliases=[], unit_id="u10", ordinal=10, origin="scene_analysis")
+    conn.execute("UPDATE characters SET is_group=1 WHERE id=?", (cid_grp,))
+    cid_m1, _ = repo.upsert_character(conn, "b1", "ケン", name_zh="肯", aliases=[], unit_id="u20", ordinal=20, origin="scene_analysis")
+    cid_m2, _ = repo.upsert_character(conn, "b1", "タロウ", name_zh="太郎", aliases=[], unit_id="u20", ordinal=20, origin="scene_analysis")
+    for m in (cid_m1, cid_m2):
+        conn.execute(
+            "INSERT INTO group_members(group_id, member_id, book_id, reason, created_at) VALUES (?,?,?,?,?)",
+            (cid_grp, m, "b1", "ev", "2026-01-01"),
+        )
+    for a, b, ord_ in ((cid_boss, cid_grp, 10), (cid_boss, cid_m1, 20), (cid_boss, cid_m2, 20)):
+        conn.execute(
+            "INSERT INTO relation_notes(book_id, scene_id, a_id, b_id, relation_zh, a_is, b_is, kind, "
+            "evidence_unit_ids_json, evidence_quote, first_ordinal, created_at) "
+            "VALUES ('b1', 's1', ?, ?, '主從', '主人', '隨從', 'identity', '[\"u10\"]', '領主と', ?, '2026-01-01')",
+            (a, b, ord_),
+        )
+
+    # First: only 1 of 2 members has an individual relation -> group relation MUST stay active
+    lk_partial = {
+        "_chars": {"c0": cid_boss, "cg": cid_grp, "c1": cid_m1, "c2": cid_m2},
+        "_ev": {"n1": ("note", 1, 10), "n2": ("note", 2, 20), "n3": ("note", 3, 20)},
+        "_allowed": {"p1": {"n1"}, "p2": {"n2"}},
+        "_pairs": {"p1": (cid_boss, cid_grp), "p2": (cid_boss, cid_m1)},
+    }
+    parsed_partial = relations.RelationsOutput.model_validate({
+        "relations": [
+            {"a": "c0", "b": "cg", "relation": "主從", "a_is": "主人", "b_is": "隨從",
+             "kind": "identity", "certainty": "explicit", "facts": ["n1"], "known_from": "n1", "reason": "r"},
+            {"a": "c0", "b": "c1", "relation": "主從", "a_is": "主人", "b_is": "隨從",
+             "kind": "identity", "certainty": "explicit", "facts": ["n2"], "known_from": "n2", "reason": "r"},
+        ]
+    })
+    stats_p: dict[str, int] = {}
+    relations.apply(conn, "b1", [(parsed_partial, lk_partial)], stats=stats_p)
+    assert not stats_p.get("group_relations_retired")
+    assert conn.execute("SELECT until_ordinal FROM relations WHERE b_id=?", (cid_grp,)).fetchone()[0] is None
+
+    # Second: BOTH members have individual relations -> group relation ends at ordinal 20 (spoiler-free before 20)
+    lk_full = {
+        "_chars": {"c0": cid_boss, "cg": cid_grp, "c1": cid_m1, "c2": cid_m2},
+        "_ev": {"n1": ("note", 1, 10), "n2": ("note", 2, 20), "n3": ("note", 3, 20)},
+        "_allowed": {"p1": {"n1"}, "p2": {"n2"}, "p3": {"n3"}},
+        "_pairs": {"p1": (cid_boss, cid_grp), "p2": (cid_boss, cid_m1), "p3": (cid_boss, cid_m2)},
+    }
+    parsed_full = relations.RelationsOutput.model_validate({
+        "relations": [
+            *parsed_partial.model_dump()["relations"],
+            {"a": "c0", "b": "c2", "relation": "主從", "a_is": "主人", "b_is": "隨從",
+             "kind": "identity", "certainty": "explicit", "facts": ["n3"], "known_from": "n3", "reason": "r"},
+        ]
+    })
+    stats_f: dict[str, int] = {}
+    relations.apply(conn, "b1", [(parsed_full, lk_full)], stats=stats_f)
+    assert stats_f.get("group_relations_retired") == 1
+    assert conn.execute("SELECT until_ordinal FROM relations WHERE b_id=?", (cid_grp,)).fetchone()[0] == 20
+    # Spoiler-free check: still visible at 15, retired at 25
+    assert any(r["b_id"] == cid_grp for r in relations.visible(conn, "b1", 15))
+    assert not any(r["b_id"] == cid_grp for r in relations.visible(conn, "b1", 25))
+    # Full-book build_relations hides the now-redundant group node automatically
+    rel_map = build_relations(conn, "b1", min_shared_scenes=1)
+    assert cid_grp not in {n["id"] for n in rel_map["nodes"]}
+    assert {cid_boss, cid_m1, cid_m2} <= {n["id"] for n in rel_map["nodes"]}
+    conn.close()
