@@ -187,6 +187,16 @@ class TaskQueue:
         answered = {p.stem for p in (self.root / "answers").glob("*.json")}
         return sorted(p.stem for p in (self.root / "tasks").glob("*.json") if p.stem not in answered)
 
+    def release_claims(self) -> int:
+        """Delete claim files for currently open tasks so the next session can pick them up immediately."""
+        removed = 0
+        for tid in self.open_tasks():
+            claim = self.root / "claims" / tid
+            if claim.exists():
+                claim.unlink(missing_ok=True)
+                removed += 1
+        return removed
+
     def _is_claimed(self, tid: str, now: float) -> bool:
         claim = self.root / "claims" / tid
         if not claim.exists():

@@ -51,17 +51,31 @@ def agent_resume(workspace: WS) -> None:
 
 @agent_app.command("agy")
 def agent_agy(
-    epub: Annotated[str, typer.Argument(help="Source EPUB (DRM-free)")],
+    epub: Annotated[str | None, typer.Argument(help="Source EPUB (DRM-free); omit when using --resume")] = None,
+    *,
     workspace: WS,
     model: Annotated[str, typer.Option("--model", help="Antigravity model slug (e.g. gemini-4-hydrogen-medium)")] = "gemini-4-hydrogen-medium",
     limit_units: Annotated[int | None, typer.Option("--limit-units", help="Only the first N body units")] = None,
     read_only: Annotated[bool, typer.Option("--read-only", help="Build series memory only and stop before translating")] = False,
     max_tasks: Annotated[int, typer.Option("--max-tasks", help="Max tasks per Antigravity agent session")] = 12,
+    resume: Annotated[bool, typer.Option("--resume", help="Continue the existing run in this workspace")] = False,
 ) -> None:
     """Run NCTE with Antigravity (`agy -p` + MCP) as phase-scoped Translation Agent sessions (ADR-118)."""
     import threading
 
     from .agent import agy_driver, runner
+    from .agent.tasks import TaskQueue
+
+    rid: str | None = None
+    epub_path: Path | None = None
+    if resume:
+        rid = TaskQueue(workspace).state().get("run_id")
+        if not rid:
+            raise typer.BadParameter("no run in this workspace")
+    else:
+        if not epub:
+            raise typer.BadParameter("provide EPUB path or pass --resume")
+        epub_path = Path(epub).expanduser().resolve()
 
     done = threading.Event()
     stop = threading.Event()
@@ -70,8 +84,11 @@ def agent_agy(
 
     def engine() -> None:
         try:
-            result.update(runner.serve(workspace, Path(epub).expanduser().resolve(), limit=limit_units,
-                                       read_only=read_only, stop=stop, log=typer.echo))
+            if resume:
+                result.update(runner.serve(workspace, run_id=rid, stop=stop, log=typer.echo))
+            else:
+                result.update(runner.serve(workspace, epub_path, limit=limit_units,
+                                           read_only=read_only, stop=stop, log=typer.echo))
         except BaseException as exc:
             err.append(exc)
         finally:

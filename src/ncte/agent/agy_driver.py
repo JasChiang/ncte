@@ -19,11 +19,14 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import NCTEError
+from ..llm.agy_cli import BAD_COMMAND, NOT_LOGGED_IN, USAGE_LIMIT, plan_usage
 from .tasks import TaskQueue
 
 MAX_TASKS_PER_SESSION = 12
 SESSION_TIMEOUT_SECONDS = 900  # 15 minutes per phase-scoped Translation Agent session
 MAX_EMPTY_SESSIONS = 2
+DEFAULT_RETRY_WAITS: tuple[float, ...] = (30.0, 60.0, 120.0)
+QUOTA_FALLBACK_WAIT = 600.0
 
 _PHASE_OF: dict[str, str] = {
     "scene_windows": "read",
@@ -157,16 +160,80 @@ def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | 
     return data
 
 
+def _classify_error(res: dict[str, Any]) -> str:
+    msg = str(res.get("error") or "").lower()
+    if any(tok in msg for tok in NOT_LOGGED_IN) or any(tok in msg for tok in BAD_COMMAND):
+        return "fatal"
+    if any(tok in msg for tok in USAGE_LIMIT):
+        return "quota"
+    return "transient"
+
+
+def _read_quota(binary: str | None, model: str) -> dict[str, Any] | None:
+    exe = binary or agy_binary()
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "-p", "/quota", "--output-format", "json"],
+                              capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return plan_usage(json.loads(proc.stdout), model)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _quota_wait_seconds(binary: str | None, model: str, *, fallback: float = QUOTA_FALLBACK_WAIT) -> float:
+    info = _read_quota(binary, model)
+    if not info:
+        return fallback
+    windows = info.get("windows") or {}
+    now = time.time()
+    candidates: list[float] = []
+    if isinstance(windows.get("5h"), dict) and windows["5h"].get("resets_at"):
+        candidates.append(float(windows["5h"]["resets_at"]))
+    else:
+        for w in windows.values():
+            if isinstance(w, dict) and w.get("resets_at") and float(w.get("used") or 0) >= 0.99:
+                candidates.append(float(w["resets_at"]))
+        if not candidates:
+            for w in windows.values():
+                if isinstance(w, dict) and w.get("resets_at"):
+                    candidates.append(float(w["resets_at"]))
+    future = sorted(ts - now for ts in candidates if 0 < ts - now <= 21600)
+    if future:
+        return max(30.0, future[0] + 30.0)
+    return fallback
+
+
+def _sleep_interruptible(seconds: float, stop: threading.Event, engine_done: threading.Event,
+                         sleep_fn: Callable[[float], None] | None = None) -> None:
+    if sleep_fn is not None:
+        sleep_fn(seconds)
+        return
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stop.is_set() and not engine_done.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
+
+
 def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Event,
                 stop: threading.Event, log: Callable[[str], None] = lambda _: None,
                 max_tasks_per_session: int = MAX_TASKS_PER_SESSION,
                 session_fn: Callable[..., dict[str, Any]] = run_agy_session,
-                cwd: Path | None = None) -> list[dict[str, Any]]:
+                cwd: Path | None = None,
+                sleep_fn: Callable[[float], None] | None = None,
+                quota_wait_fn: Callable[[str], float] | None = None,
+                retry_waits: tuple[float, ...] = DEFAULT_RETRY_WAITS) -> list[dict[str, Any]]:
     """Run phase-scoped unmodified ``agy -p`` Translation Agent sessions until the engine finishes or ``stop`` is set."""
     q = TaskQueue(workspace)
     ws_path = Path(workspace).expanduser().resolve()
     sessions: list[dict[str, Any]] = []
     empty_runs = 0
+    consecutive_errors = 0
+    q.release_claims()
     while not engine_done.is_set() and not stop.is_set():
         pending = q.open_tasks()
         if not pending:
@@ -180,18 +247,40 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
         log(f"Antigravity Translation Agent（{model}）：啟動{scope}工作對話…")
         res = session_fn(ws_path, model=model, phase=phase, scene_id=scene_id,
                          max_tasks=max_tasks_per_session, stop=stop, cwd=cwd)
+        q.release_claims()
         sessions.append({"phase": phase, "scene_id": scene_id, **res})
         answered_after = len(list((q.root / "answers").glob("*.json")))
         delta = answered_after - answered_before
         log(f"Antigravity Translation Agent：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
         if stop.is_set() or engine_done.is_set():
             break
-        if delta == 0:
-            empty_runs += 1
-            if res.get("status") == "ERROR" or empty_runs >= MAX_EMPTY_SESSIONS:
-                err = res.get("error") or "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+        if delta > 0:
+            empty_runs = 0
+            consecutive_errors = 0
+            continue
+        has_error = res.get("status") == "ERROR" or bool(res.get("error"))
+        if has_error:
+            kind = _classify_error(res)
+            err = res.get("error") or "Antigravity Agent 發生錯誤"
+            if kind == "fatal":
                 stop.set()
                 raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
-        else:
-            empty_runs = 0
+            if kind == "quota":
+                wait = quota_wait_fn(model) if quota_wait_fn else _quota_wait_seconds(None, model)
+                log(f"Antigravity 額度暫時用盡，等待 {int(wait)} 秒後自動續跑…（{err[:160]}）")
+                _sleep_interruptible(wait, stop, engine_done, sleep_fn)
+                continue
+            if consecutive_errors < len(retry_waits):
+                wait = retry_waits[consecutive_errors]
+                consecutive_errors += 1
+                log(f"Antigravity 暫時錯誤，等待 {int(wait)} 秒後重試（第 {consecutive_errors}/{len(retry_waits)} 次）：{err[:160]}")
+                _sleep_interruptible(wait, stop, engine_done, sleep_fn)
+                continue
+            stop.set()
+            raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
+        empty_runs += 1
+        if empty_runs >= MAX_EMPTY_SESSIONS:
+            err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+            stop.set()
+            raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
     return sessions

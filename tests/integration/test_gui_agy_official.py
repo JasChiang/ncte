@@ -269,3 +269,137 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
 ])
 def test_agy_driver_phase_mapping(stage, phase):
     assert agy_driver.phase_of(stage) == phase
+
+
+def test_task_queue_release_claims(tmp_path: Path):
+    q = TaskQueue(tmp_path)
+    tid = q.put(stage="translate", model="agent/model",
+                messages=[{"role": "system", "content": "r"}, {"role": "user", "content": "{}"}],
+                schema=None, id_codes={})
+    claimed = q.claim_next()
+    assert claimed is not None and claimed.id == tid
+    assert q.claim_next() is None
+    assert q.release_claims() == 1
+    assert q.release_claims() == 0
+    reclaimed = q.claim_next()
+    assert reclaimed is not None and reclaimed.id == tid
+
+
+def test_agy_driver_quota_wait_and_continue(tmp_path: Path):
+    q = TaskQueue(tmp_path)
+    tid = q.put(stage="translate", model="agent/model",
+                messages=[{"role": "system", "content": "r"}, {"role": "user", "content": "{}"}],
+                schema=None, id_codes={})
+    done = threading.Event()
+    stop = threading.Event()
+    slept: list[float] = []
+    calls = {"n": 0}
+
+    def fake_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
+                     scene_id=None, cwd=None):
+        calls["n"] += 1
+        t = q.claim_next()
+        if calls["n"] <= 2:
+            # Leave claim stranded on purpose to verify release_claims() clears it after error
+            assert t is not None and t.id == tid
+            return {"status": "ERROR", "error": "RESOURCE_EXHAUSTED: 5h quota limit reached"}
+        assert t is not None and t.id == tid
+        assert q.submit(t.id, json.dumps({"translations": [{"unit_id": "P1", "translated_text": "好"}]})) == []
+        done.set()
+        return {"status": "SUCCESS"}
+
+    sessions = agy_driver.drive_queue(
+        tmp_path, model="gemini-4-hydrogen-medium", engine_done=done, stop=stop,
+        session_fn=fake_session, sleep_fn=slept.append, quota_wait_fn=lambda _m: 45.0,
+    )
+    assert len(sessions) == 3
+    assert slept == [45.0, 45.0]
+
+
+def test_agy_driver_transient_retry_and_exhaustion(tmp_path: Path):
+    from ncte.errors import NCTEError
+
+    q = TaskQueue(tmp_path)
+    q.put(stage="translate", model="agent/model",
+          messages=[{"role": "system", "content": "r"}, {"role": "user", "content": "{}"}],
+          schema=None, id_codes={})
+    done = threading.Event()
+    stop = threading.Event()
+    slept: list[float] = []
+    calls = {"n": 0}
+
+    def failing_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
+                        scene_id=None, cwd=None):
+        calls["n"] += 1
+        return {"status": "ERROR", "error": "network connection reset"}
+
+    with pytest.raises(NCTEError, match="network connection reset"):
+        agy_driver.drive_queue(
+            tmp_path, model="gemini-4-hydrogen-medium", engine_done=done, stop=stop,
+            session_fn=failing_session, sleep_fn=slept.append, retry_waits=(1.0, 2.0),
+        )
+    assert calls["n"] == 3
+    assert slept == [1.0, 2.0]
+    assert stop.is_set()
+
+
+def test_agy_driver_fatal_error_stops_immediately(tmp_path: Path):
+    from ncte.errors import NCTEError
+
+    q = TaskQueue(tmp_path)
+    q.put(stage="translate", model="agent/model",
+          messages=[{"role": "system", "content": "r"}, {"role": "user", "content": "{}"}],
+          schema=None, id_codes={})
+    done = threading.Event()
+    stop = threading.Event()
+    slept: list[float] = []
+    calls = {"n": 0}
+
+    def auth_error_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
+                           scene_id=None, cwd=None):
+        calls["n"] += 1
+        return {"status": "ERROR", "error": "401 not logged in"}
+
+    with pytest.raises(NCTEError, match="not logged in"):
+        agy_driver.drive_queue(
+            tmp_path, model="gemini-4-hydrogen-medium", engine_done=done, stop=stop,
+            session_fn=auth_error_session, sleep_fn=slept.append,
+        )
+    assert calls["n"] == 1
+    assert slept == []
+    assert stop.is_set()
+
+
+def test_cli_agent_agy_resume_option(tmp_path: Path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from ncte.agent import runner as agent_runner
+    from ncte.cli import app
+
+    ws = tmp_path / "ws"
+    TaskQueue(ws).set_state(run_id="r_test123")
+    seen: dict[str, object] = {}
+
+    def fake_serve(workspace, epub=None, **kwargs):
+        seen["workspace"] = workspace
+        seen["epub"] = epub
+        seen.update(kwargs)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(agent_runner, "serve", fake_serve)
+    monkeypatch.setattr(agy_driver, "drive_queue", lambda *a, **kw: [{"phase": "translate"}])
+    res = CliRunner().invoke(app, ["agent", "agy", "-w", str(ws), "--resume"])
+    assert res.exit_code == 0, res.output
+    assert seen["run_id"] == "r_test123"
+    assert seen["epub"] is None
+    out = json.loads(res.output)
+    assert out["run"]["status"] == "completed" and out["sessions"] == 1
+
+    # Missing EPUB without --resume errors cleanly
+    res2 = CliRunner().invoke(app, ["agent", "agy", "-w", str(ws)])
+    assert res2.exit_code != 0
+
+    # --resume with no run in workspace errors cleanly
+    ws_empty = tmp_path / "empty"
+    res3 = CliRunner().invoke(app, ["agent", "agy", "-w", str(ws_empty), "--resume"])
+    assert res3.exit_code != 0

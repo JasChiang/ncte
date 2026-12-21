@@ -1479,3 +1479,8 @@ open workspace/eval/<timestamp>/report.html
   - 耗時 3 分 14 秒（4 次獨立啟動；單題無錯誤、無重試）；去重規則檔共寫入 `agent/rules/` 15 份。
   - Antigravity Gemini 額度（含同時段本對話，僅供參考）：週剩餘 `85.14% → 84.95%`（`-0.19%`；ADR-117 單 session 為 `-1.48%`）、5 小時剩餘 `87.88% → 86.18%`（`-1.70%`）。
   - 驗證：`ncte validate --original tests/fixtures/basic.epub` OK、EPUBCheck 5.4.0 通過（0 error / 0 warning），`needs_review: 0`、`rebuild_errors: 0`。
+- 全書長跑前強固修正（2026-12-21）：
+  - `qa/rules.py`：`term_in_text` 允許片假名詞尾緊接非接續片假名的小 `ッ`/`ｯ`（例：`クリスッ！`、`クリスーッ！` 仍命中；`キ` 不誤中 `キッド`、`クリス` 不誤中 `クリスッス`）。
+  - `agent/tasks.py`：新增 `TaskQueue.release_claims()` 釋放未完成任務殘留的認領鎖，避免逾時或錯誤 session 卡住 30 分鐘。
+  - `agent/agy_driver.py`：辨識 fatal（登入／指令錯誤立即停止）、quota（查 `agy -p /quota` 計算等待秒數並可中斷地自動續跑，不計入 `empty_runs`／重試次數）與 transient（退避重試 `30/60/120` 秒）。
+  - `cli_agent.py`：`ncte agent agy` 新增 `--resume` 續跑既有工作區 run。

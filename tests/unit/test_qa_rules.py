@@ -123,6 +123,13 @@ def test_glossary_katakana_word_boundaries():
     assert ("glossary_mismatch", "high") in run("マリーは微笑んだ。", "她微笑了。", glossary=g)
     assert not term_in_text("クリス", "スタークリス")
     assert term_in_text("クリス", "聖騎士クリス")
+    # Trailing small tsu (shout/cutoff) still matches; inside a word (キッド, クリスッス) does not
+    assert term_in_text("クリス", "クリスッ！")
+    assert term_in_text("クリス", "クリスーッ！")
+    assert term_in_text("クリス", "クリスッ")
+    assert not term_in_text("キ", "キッド")
+    assert not term_in_text("クリス", "クリスッス")
+    assert ("glossary_mismatch", "high") in run("「クリスッ！」と叫んだ。", "她大喊：「喂！」", glossary=g)
     assert [x["source_term"] for x in relevant_glossary(g, "クリス・ヴァイスとスタークリスタル")] == ["クリス"]
 
 

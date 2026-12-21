@@ -23,6 +23,8 @@ from .typeset import halfwidth
 KANA_RE = re.compile("[\u3041-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff6f\uff71-\uff9f]")
 KANA_RUN_RE = re.compile("[\u3041-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff6f\uff71-\uff9f]+")
 _KATA_LETTER = "\u30a1-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff66-\uff6f\uff71-\uff9f"
+_KATA_SMALL_TSU = "\u30c3\uff6f"
+_KATA_LETTER_NO_TSU = "\u30a1-\u30c2\u30c4-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff66-\uff6e\uff71-\uff9f"
 _KATA_LONG = "\u30fc\uff70"
 _KATA_LETTER_RE = re.compile(f"[{_KATA_LETTER}]")
 _KATA_END_RE = re.compile(f"[{_KATA_LETTER}{_KATA_LONG}]")
@@ -76,13 +78,14 @@ def term_in_text(term: str, text: str) -> bool:
 
     A katakana name inside a longer katakana compound (「クリス」 inside 「スタークリスタル」) is not a match.
     Middle dots (「・」) separate words (「クリス・ヴァイス」 matches 「クリス」), and a trailing prolonged mark
-    not followed by katakana (「クリスー！」) still counts as the name; a prolonged mark before the term or
-    continuing into more katakana (「スタークリス」「アリーナス」) belongs to the longer word.
+    or small tsu not followed by katakana (「クリスー！」「クリスッ！」「クリスーッ！」) still counts as the
+    name; a prolonged mark before the term or continuing into more katakana (「スタークリス」「アリーナス」
+    「キッド」「クリスッス」) belongs to the longer word.
     """
     if not term or term not in text:
         return False
     left = f"(?<![{_KATA_LETTER}{_KATA_LONG}])" if _KATA_LETTER_RE.fullmatch(term[0]) else ""
-    right = (f"(?![{_KATA_LETTER}]|[{_KATA_LONG}][{_KATA_LETTER}])"
+    right = (f"(?![{_KATA_LETTER_NO_TSU}]|[{_KATA_LONG}{_KATA_SMALL_TSU}]+[{_KATA_LETTER_NO_TSU}])"
              if _KATA_END_RE.fullmatch(term[-1]) else "")
     if not left and not right:
         return True
