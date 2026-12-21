@@ -204,3 +204,114 @@ def test_missing_zh_character_card_survives_max_names_cap(tmp_path: Path):
     assert len(payload["names"]) <= MAX_NAMES
     assert any(n["ja"] == "実の母親" and n["category"] == "character" for n in payload["names"])
     conn.close()
+
+
+def test_relations_apply_collapses_zero_line_descriptive_same_person(tmp_path: Path):
+    from ncte.analysis import relations
+
+    conn = _setup_db(tmp_path)
+    # 0-utterance descriptive card introduced at ordinal 1
+    cid_desc, _ = repo.upsert_character(
+        conn, "b1", "流れるような黒髪の女性", name_zh="飄逸黑髮的女性", aliases=[],
+        unit_id="u1", ordinal=1, origin="scene_analysis",
+    )
+    # Named card revealed at ordinal 2
+    cid_real, _ = repo.upsert_character(
+        conn, "b1", "クリス・ヴァイス", name_zh="克莉絲·維斯", aliases=[],
+        unit_id="u2", ordinal=2, origin="scene_analysis",
+    )
+    # Active dual-identity card WITH spoken lines must NOT be auto-merged
+    cid_active, _ = repo.upsert_character(
+        conn, "b1", "仮面を付けた青年", name_zh="戴面具的青年", aliases=[],
+        unit_id="u1", ordinal=1, origin="scene_analysis",
+    )
+    cid_real2, _ = repo.upsert_character(
+        conn, "b1", "カイル・ナイト", name_zh="凱爾·奈特", aliases=[],
+        unit_id="u2", ordinal=2, origin="scene_analysis",
+    )
+    conn.execute(
+        "INSERT INTO utterances(id, book_id, unit_id, scene_id, quote_index, quote_start, quote_end, quote_text, "
+        "speaker_id_nullable, status, resolution_source, updated_at) "
+        "VALUES ('q1', 'b1', 'u1', 's1', 0, 0, 4, '「ほう」', ?, 'explicit', 'scene_analysis', '2026-01-01')",
+        (cid_active,),
+    )
+    # Create explicit same_person links via relation_notes + relations.apply
+    for a, b in ((cid_desc, cid_real), (cid_active, cid_real2)):
+        conn.execute(
+            "INSERT INTO relation_notes(book_id, scene_id, a_id, b_id, relation_zh, a_is, b_is, kind, "
+            "evidence_unit_ids_json, evidence_quote, first_ordinal, created_at) "
+            "VALUES ('b1', 's1', ?, ?, '同一人', '初登場', '本名', 'same_person', '[\"u2\"]', '彼女の名は', 2, '2026-01-01')",
+            (a, b),
+        )
+    ev = {
+        "n1": ("note", 1, 2),
+        "n2": ("note", 2, 2),
+    }
+    lk = {
+        "_chars": {"c1": cid_desc, "c2": cid_real, "c3": cid_active, "c4": cid_real2},
+        "_ev": ev,
+        "_allowed": {"p1": {"n1"}, "p2": {"n2"}},
+        "_pairs": {"p1": (cid_desc, cid_real), "p2": (cid_active, cid_real2)},
+    }
+    parsed = relations.RelationsOutput.model_validate({
+        "relations": [
+            {"a": "c1", "b": "c2", "relation": "同一人", "a_is": "初登場", "b_is": "本名",
+             "kind": "same_person", "certainty": "explicit", "facts": ["n1"], "known_from": "n1", "reason": "r"},
+            {"a": "c3", "b": "c4", "relation": "同一人", "a_is": "別身份", "b_is": "本名",
+             "kind": "same_person", "certainty": "explicit", "facts": ["n2"], "known_from": "n2", "reason": "r"},
+        ]
+    })
+    stats: dict[str, int] = {}
+    relations.apply(conn, "b1", [(parsed, lk)], stats=stats)
+
+    assert stats.get("same_person_merged") == 1
+    remaining = {r[0] for r in conn.execute("SELECT id FROM characters WHERE book_id='b1'").fetchall()}
+    assert cid_desc not in remaining and cid_real in remaining
+    # Self-loop removed
+    assert conn.execute("SELECT COUNT(*) FROM relations WHERE a_id=b_id").fetchone()[0] == 0
+    # Spoiler safety: before reveal (ordinal 1), real name is NOT exposed
+    row_real = conn.execute("SELECT * FROM characters WHERE id=?", (cid_real,)).fetchone()
+    early = character_view(conn, "b1", row_real, 1)
+    assert early is not None and early["name_ja"] == "流れるような黒髪の女性"
+    assert "クリス・ヴァイス" not in early["aliases_ja"]
+    # Active dual-persona card remains separate
+    assert cid_active in remaining and cid_real2 in remaining
+    conn.close()
+
+
+def test_build_relations_hides_unrelated_nameless_extras_by_default(tmp_path: Path):
+    from ncte.reports.codex import build_relations
+
+    conn = _setup_db(tmp_path)
+    conn.execute(
+        "INSERT INTO units(id, book_id, resource_id, resource_href, spine_index, ordinal, xpath, kind, source_text, "
+        "plain_text, inline_map_json, ruby_count, translatable, source_hash, scene_id) "
+        "VALUES ('u4', 'b1', 'r1', 'ch1.xhtml', 0, 4, '/p[4]', 'text', "
+        "'星野ミナとリリア・ヴァイスとすれ違った騎士と兵士たちと貴族たちがいた。', "
+        "'星野ミナとリリア・ヴァイスとすれ違った騎士と兵士たちと貴族たちがいた。', '{}', 0, 1, 'h4', 's1')"
+    )
+    cid_main, _ = repo.upsert_character(conn, "b1", "星野ミナ", name_zh="星野米娜", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    cid_iso, _ = repo.upsert_character(conn, "b1", "リリア・ヴァイス", name_zh="莉莉亞·維斯", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    cid_extra, _ = repo.upsert_character(conn, "b1", "すれ違った騎士", name_zh="擦身而過的騎士", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    cid_crowd, _ = repo.upsert_character(conn, "b1", "兵士たち", name_zh="士兵們", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    cid_rel_extra, _ = repo.upsert_character(conn, "b1", "貴族たち", name_zh="貴族們", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    conn.execute(
+        "INSERT INTO relations(book_id, a_id, b_id, relation_zh, a_is, b_is, kind, certainty, since_ordinal, "
+        "fact_ids_json, reason, origin, created_at) VALUES ('b1', ?, ?, '同場', 'A', 'B', 'identity', 'explicit', 4, '[]', 'r', 'llm', '2026-01-01')",
+        (cid_main, cid_rel_extra),
+    )
+
+    rel_default = build_relations(conn, "b1", min_shared_scenes=1)
+    ids_default = {n["id"] for n in rel_default["nodes"]}
+    assert cid_main in ids_default
+    assert cid_iso in ids_default          # named isolated character is KEPT
+    assert cid_rel_extra in ids_default    # extra participating in a relation is KEPT
+    assert cid_extra not in ids_default    # nameless unrelated extra is HIDDEN
+    assert cid_crowd not in ids_default    # generic crowd with no relations is HIDDEN
+    assert rel_default["hidden_extras"] == 2
+
+    rel_all = build_relations(conn, "b1", min_shared_scenes=1, include_extras=True)
+    ids_all = {n["id"] for n in rel_all["nodes"]}
+    assert {cid_extra, cid_crowd} <= ids_all
+    assert rel_all["hidden_extras"] == 0
+    conn.close()

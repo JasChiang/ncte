@@ -16,7 +16,7 @@ from typing import Any
 
 from ..epub.units import match_text
 from ..memory.entities import entity_forms, senses
-from ..memory.repository import card_label, findable
+from ..memory.repository import card_label, findable, is_generic_extra_name
 from ..series import INF_POS, SERIES_SCOPE, Pos, volumes
 
 KIND_ZH = {"character": "人物", "organization": "團體", "place": "地點", "item": "物品", "skill": "技能", "term": "用語"}
@@ -99,7 +99,7 @@ def build_index(conn: sqlite3.Connection, book_id: str, upto: Pos = INF_POS) -> 
 
 
 def build_relations(conn: sqlite3.Connection, book_id: str, upto: Pos = INF_POS, *,
-                    min_shared_scenes: int = 2) -> dict[str, Any]:
+                    min_shared_scenes: int = 2, include_extras: bool = False) -> dict[str, Any]:
     """Nodes: characters revealed before ``upto``. Edges: (a) facts whose subject is a character and whose
     object names another character, (b) co-appearance in the same scene (weight = number of scenes)."""
     vols = volumes(conn)
@@ -169,16 +169,46 @@ def build_relations(conn: sqlite3.Connection, book_id: str, upto: Pos = INF_POS,
         for i, a in enumerate(present):
             for b in present[i + 1:]:
                 pair[(a, b)] += 1
-    nodes: list[dict[str, Any]] = [{"id": cid, "label": label[cid], "scenes": appearances[cid]}
-                                   for cid in names if appearances[cid]]
-    nodes.sort(key=lambda n: -n["scenes"])
+    rel = [f for f in facts if f["targets"]]
+    attrs = [f for f in facts if not f["targets"]]
+    char_by_rep = {c["id"]: c for c in chars if rep.get(c["id"]) == c["id"]}
+    rel_ids: set[str] = {f["subject"] for f in rel} | {t for f in rel for t in f["targets"]}
+    for r in conn.execute(f"SELECT book_id, a_id, b_id, since_ordinal, until_ordinal FROM relations WHERE {SERIES_SCOPE}",
+                          (book_id,)):
+        vp = (vols.get(r["book_id"], 1.0), r["since_ordinal"])
+        if vp >= upto:
+            continue
+        if r["until_ordinal"] is not None and (vols.get(r["book_id"], 1.0), r["until_ordinal"]) <= upto:
+            continue
+        rel_ids.add(rep.get(r["a_id"], r["a_id"]))
+        rel_ids.add(rep.get(r["b_id"], r["b_id"]))
+    utt_counts: Counter[str] = Counter()
+    for r in conn.execute(f"SELECT speaker_id_nullable FROM utterances WHERE {SERIES_SCOPE} "
+                          "AND speaker_id_nullable IS NOT NULL", (book_id,)):
+        utt_counts[rep.get(r[0], r[0])] += 1
+
+    def _is_hidden_extra(cid: str) -> bool:
+        if include_extras or cid in rel_ids or utt_counts.get(cid, 0) >= 2:
+            return False
+        c = char_by_rep.get(cid)
+        if c is None:
+            return False
+        is_grp = bool(c["is_group"]) if "is_group" in c.keys() else False
+        if not (is_grp or is_generic_extra_name(c["canonical_name"])):
+            return False
+        aliases = json.loads(c["aliases_json"] or "[]")
+        return not any(any(sep in a for sep in ("・", "･", "·")) for a in aliases)
+
+    all_nodes: list[dict[str, Any]] = [{"id": cid, "label": label[cid], "scenes": appearances[cid]}
+                                       for cid in names if appearances[cid]]
+    all_nodes.sort(key=lambda n: -n["scenes"])
+    nodes = [n for n in all_nodes if not _is_hidden_extra(n["id"])]
+    hidden_extras = len(all_nodes) - len(nodes)
     keep = {n["id"] for n in nodes}
     edges = [{"a": a, "b": b, "shared_scenes": n} for (a, b), n in pair.items() if n >= min_shared_scenes
              and a in keep and b in keep]
-    rel = [f for f in facts if f["targets"]]
-    attrs = [f for f in facts if not f["targets"]]
     return {"nodes": nodes, "co_appearance": sorted(edges, key=lambda e: -e["shared_scenes"]),
-            "relations": rel, "attributes": attrs, "labels": label}
+            "relations": rel, "attributes": attrs, "labels": label, "hidden_extras": hidden_extras}
 
 
 # --------------------------------------------------------------------------- rendering
@@ -297,8 +327,10 @@ def relations_html(rel: dict[str, Any], labels: dict[float, str], title: str, sc
         for f in sorted(rel["relations"], key=lambda f: f["position"]))
     co = "".join(f"<tr><td>{escape(lab[e['a']])}</td><td>{escape(lab[e['b']])}</td><td>{e['shared_scenes']}</td></tr>"
                  for e in rel["co_appearance"][:60])
+    hidden = int(rel.get("hidden_extras") or 0)
+    hidden_note = f"（已略過 {hidden} 個無關聯過場路人節點）" if hidden else ""
     body = (f"<h1>{escape(title)}：人物關係圖</h1><p class='muted'>{escape(scope)}。實線＝同場出現（越粗越多），"
-            f"虛線＝有原文證據的關係。滑過線條可看說明。</p>{relations_svg(rel)}"
+            f"虛線＝有原文證據的關係。滑過線條可看說明。{escape(hidden_note)}</p>{relations_svg(rel)}"
             f"<h2>有原文證據的人物關係</h2><div class='wrap'><table><tr><th>人物</th><th>關係</th><th>內容</th><th>相關人物</th>"
             f"<th>確定度</th><th>原文證據／位置</th></tr>{rows}</table></div>"
             f"<h2>同場出現次數</h2><div class='wrap'><table><tr><th>人物</th><th>人物</th><th>共同場景數</th></tr>{co}</table></div>")

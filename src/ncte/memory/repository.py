@@ -212,6 +212,23 @@ def is_descriptive_name(name: str) -> bool:
     return False
 
 
+_GENERIC_EXTRA_RE = re.compile(
+    r"^(?:女性|男性|若い|老いた|年配の|別の|他の)?"
+    r"(?:兵士|騎士|貴族|給仕|侍者|使用人|職員|生徒|学生|クラスメイト|同級生|"
+    r"民衆|村人|町人|住民|御者|作業員|文官|従者|付添人|取り巻き|受験者|"
+    r"通行人|見物人|客|店員|護衛|衛兵)"
+    r"(?:たち|達|の二人|の一人)?$"
+)
+
+
+def is_generic_extra_name(name: str) -> bool:
+    """Whether ``name`` denotes a nameless background extra or generic crowd (not a proper name or key role)."""
+    s = name.strip()
+    if not s or placeholder_name(s):
+        return False
+    return is_descriptive_name(s) or bool(_GENERIC_EXTRA_RE.match(s))
+
+
 def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new_name: str, *,
                            new_zh: str | None = None, ordinal: int | None = None) -> bool:
     """Upgrade a descriptive or placeholder ``canonical_name`` to a revealed proper name (spoiler-safe).

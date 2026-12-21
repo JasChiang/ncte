@@ -370,7 +370,56 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
                      "relations.since_ordinal AND (e.until_ordinal IS NULL OR e.until_ordinal>relations.since_ordinal) AND "
                      "((e.a_id=relations.a_id AND e.b_id=relations.b_id) OR (e.a_id=relations.b_id AND e.b_id=relations.a_id)))",
                      (book_id,))
+        _collapse_descriptive_same_person(conn, book_id, stats)
     return n
+
+
+def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:
+    """Auto-merge a 0-utterance descriptive card into the named card it is explicitly linked to via ``same_person``."""
+    from ..memory import repository as repo
+    from ..memory.entities import record_link
+    from ..series import pos
+
+    merged = 0
+    rows = conn.execute(
+        "SELECT a_id, b_id, since_ordinal FROM relations "
+        "WHERE book_id=? AND kind='same_person' AND certainty='explicit' AND origin='llm'",
+        (book_id,),
+    ).fetchall()
+    for a_id, b_id, _since in rows:
+        a = conn.execute("SELECT * FROM characters WHERE id=?", (a_id,)).fetchone()
+        b = conn.execute("SELECT * FROM characters WHERE id=?", (b_id,)).fetchone()
+        if a is None or b is None or a["id"] == b["id"]:
+            continue
+        if repo.period_of(a) is not None or repo.period_of(b) is not None:
+            continue
+        if repo.not_same(conn, a["id"], b["id"]):
+            continue
+        a_desc = repo.is_descriptive_name(a["canonical_name"])
+        b_desc = repo.is_descriptive_name(b["canonical_name"])
+        if a_desc == b_desc:
+            continue
+        drop, keep = (a, b) if a_desc else (b, a)
+        # Keep genuine active dual-identity personas separate when the descriptive card has spoken lines
+        if conn.execute("SELECT 1 FROM utterances WHERE speaker_id_nullable=? LIMIT 1", (drop["id"],)).fetchone():
+            continue
+        later = pos(conn, keep["book_id"], keep["known_from_ordinal"]) > pos(
+            conn, drop["book_id"], drop["known_from_ordinal"]
+        )
+        mine = {drop["canonical_name"], *json.loads(drop["aliases_json"] or "[]")}
+        own = [f for f in [keep["canonical_name"], *json.loads(keep["aliases_json"] or "[]")] if f not in mine]
+        repo.merge_characters(conn, keep["id"], drop["id"])
+        for form in own if later else []:
+            record_link(
+                conn, book_id, form, keep["canonical_name"],
+                "alias" if form != keep["canonical_name"] else "official",
+                origin="same_person", status="accepted",
+                unit_id=keep["known_from_unit_id"], quote=None, ordinal=keep["known_from_ordinal"],
+            )
+        conn.execute("DELETE FROM relations WHERE book_id=? AND a_id=b_id", (book_id,))
+        merged += 1
+        stats["same_person_merged"] = stats.get("same_person_merged", 0) + 1
+    return merged
 
 
 def visible(conn: sqlite3.Connection, book_id: str, upto: int | None = None) -> list[sqlite3.Row]:

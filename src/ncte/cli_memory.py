@@ -1247,6 +1247,7 @@ def relations_cmd(epub: Annotated[str, typer.Argument(help="any volume of the se
                   upto: Annotated[str | None, typer.Option("--upto", help="spoiler-free: unit id")] = None,
                   volume: Annotated[float | None, typer.Option("--volume", help="spoiler-free: up to volume N")] = None,
                   min_scenes: Annotated[int, typer.Option("--min-scenes", help="min shared scenes for an edge")] = 2,
+                  include_extras: Annotated[bool, typer.Option("--include-extras", help="Include nameless background extras with no relations")] = False,
                   fmt: Annotated[str, typer.Option("--format", help="html | md (Mermaid) | json")] = "html",
                   output: Annotated[Path | None, typer.Option("--output", "-o")] = None) -> None:
     """Character relationship map from evidence-backed facts and scene co-appearance."""
@@ -1254,7 +1255,7 @@ def relations_cmd(epub: Annotated[str, typer.Argument(help="any volume of the se
 
     book = _book(epub)
     hz, scope = _horizon(book.id, upto, volume)
-    rel = build_relations(state.conn, book.id, hz, min_shared_scenes=min_scenes)
+    rel = build_relations(state.conn, book.id, hz, min_shared_scenes=min_scenes, include_extras=include_extras)
     title = state.conn.execute("SELECT s.title FROM books b JOIN series s ON s.id=b.series_id WHERE b.id=?",
                                (book.id,)).fetchone()[0]
     out = Path(output) if output else None
@@ -1266,8 +1267,9 @@ def relations_cmd(epub: Annotated[str, typer.Argument(help="any volume of the se
         _write(book, "relations", "html", relations_html(rel, _book_labels(state.conn, book.id), title, scope), out)
     else:
         raise NCTEError("--format must be html, md or json")
+    hidden = f", {rel['hidden_extras']} extras hidden" if rel.get("hidden_extras") else ""
     typer.echo(f"{len(rel['nodes'])} characters, {len(rel['relations'])} evidence-backed relations, "
-               f"{len(rel['co_appearance'])} co-appearance links ({scope})")
+               f"{len(rel['co_appearance'])} co-appearance links{hidden} ({scope})")
 
 
 @series_app.command("move")

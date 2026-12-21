@@ -1493,3 +1493,6 @@ open workspace/eval/<timestamp>/report.html
   - `prompts/relations/v1.md`：補充日文「伯母／叔母」「伯父／叔父」不區分父系母系，母親側須譯為「阿姨／姨母」或「舅舅」。
   - 測試：新增 `tests/unit/test_character_cards.py`。
   - 盲測後補丁：`analysis/naming.py` 將缺中文名的活躍角色卡標記 `_priority` 排在 `MAX_NAMES`（80）截斷之前（`model_view` 會濾掉 `_` 鍵），避免低頻前世卡因 `count=1` 被截掉而維持 `display_name_zh=None`。
+  - 關係圖去雜訊（2026-12-21）：
+    - `analysis/relations.py`：新增 `_collapse_descriptive_same_person()`，在 `apply()` 內將「0 台詞的外貌／身分描述卡」與其明確 `same_person` 連結的真名卡防劇透自動合併（保留原描述於 `aliases` 與揭露前可見性，並清除自連邊）；若舊卡有台詞（雙身分活躍角色）則不自動合併。
+    - `memory/repository.py`、`reports/codex.py`、`cli_memory.py`：新增 `is_generic_extra_name()`，`build_relations()` 預設隱藏「無關聯且台詞少於 2 句」的無名龍套／群體節點並回報 `hidden_extras`；`ncte relations` 新增 `--include-extras` 可顯示全部節點。
