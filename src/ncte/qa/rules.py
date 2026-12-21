@@ -22,6 +22,10 @@ from .typeset import halfwidth
 # they are punctuation that is also normal in Chinese text (間隔號、長音).
 KANA_RE = re.compile("[\u3041-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff6f\uff71-\uff9f]")
 KANA_RUN_RE = re.compile("[\u3041-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff6f\uff71-\uff9f]+")
+_KATA_LETTER = "\u30a1-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff66-\uff6f\uff71-\uff9f"
+_KATA_LONG = "\u30fc\uff70"
+_KATA_LETTER_RE = re.compile(f"[{_KATA_LETTER}]")
+_KATA_END_RE = re.compile(f"[{_KATA_LETTER}{_KATA_LONG}]")
 SMALL_KANA_RE = re.compile("[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]")
 RUBY_LEAK_RE = re.compile(r"《[぀-ヿ]+》")
 NUM_RE = re.compile(r"\d+")
@@ -65,6 +69,24 @@ class Finding:
 
 def _visible(text: str) -> str:
     return "".join(ch for ch in PH_RE.sub("", text) if not ch.isspace() and ch != "　")
+
+
+def term_in_text(term: str, text: str) -> bool:
+    """Whether ``term`` occurs in ``text`` as its own katakana word (ADR-115).
+
+    A katakana name inside a longer katakana compound (「クリス」 inside 「スタークリスタル」) is not a match.
+    Middle dots (「・」) separate words (「クリス・ヴァイス」 matches 「クリス」), and a trailing prolonged mark
+    not followed by katakana (「クリスー！」) still counts as the name; a prolonged mark before the term or
+    continuing into more katakana (「スタークリス」「アリーナス」) belongs to the longer word.
+    """
+    if not term or term not in text:
+        return False
+    left = f"(?<![{_KATA_LETTER}{_KATA_LONG}])" if _KATA_LETTER_RE.fullmatch(term[0]) else ""
+    right = (f"(?![{_KATA_LETTER}]|[{_KATA_LONG}][{_KATA_LETTER}])"
+             if _KATA_END_RE.fullmatch(term[-1]) else "")
+    if not left and not right:
+        return True
+    return bool(re.search(left + re.escape(term) + right, text))
 
 
 def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: str,
@@ -188,17 +210,17 @@ def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: 
 
     def in_source(g: dict[str, Any]) -> bool:
         terms = [g.get("source_term") or g.get("ja"), *(g.get("aliases") or [])]
-        return any(t and t in src_match for t in terms)
+        return any(t and term_in_text(t, src_match) for t in terms)
 
     def rendered(g: dict[str, Any], ja: str, zh: str) -> bool:
         if zh in flat:
             return True
-        if ja in src_match:
+        if term_in_text(ja, src_match):
             return False
         # only another form is in the source. A title or description (「英雄」「学院長」) is rendered as itself, not as
         # the name: nothing to require. A part of the name (「カイル」, 「ヴァイス閣下」): that part of the rendering.
         parts = [p for p in re.split(r"[・･·]", ja) if len(p) >= 2]
-        named = [a for a in g.get("aliases") or [] if a in src_match and (a in ja or any(p in a for p in parts))]
+        named = [a for a in g.get("aliases") or [] if term_in_text(a, src_match) and (a in ja or any(p in a for p in parts))]
         if not named:
             return True
         return any(len(p) >= 2 and p in flat for p in re.split(r"[・･·]", zh))

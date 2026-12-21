@@ -103,6 +103,29 @@ def test_glossary_match_ignores_placeholders():
                    run("発行所　株式会社⟦1⟧KADOKAWA⟦/1⟧", "發行所　株式會社⟦1⟧KADOKAWA⟦/1⟧", imap=EM, glossary=g))
 
 
+def test_glossary_katakana_word_boundaries():
+    from ncte.qa.rules import term_in_text
+    from ncte.translation.cache import relevant_glossary
+
+    g = [{"source_term": "クリス", "target_term": "克莉絲", "verified": True, "category": "character"},
+         {"source_term": "アリ", "target_term": "阿里", "verified": True, "category": "character"},
+         {"source_term": "マリー", "target_term": "瑪莉", "verified": True, "category": "character"}]
+    # Inside a longer katakana compound: not a match (real-book regression: スタークリスタル ≠ クリス)
+    assert run("スタークリスタルが光った。", "星辰水晶發光了。", glossary=g) == set()
+    assert run("クリスタルを拾った。", "撿起了水晶。", glossary=g) == set()
+    assert run("アリーナスへ行った。", "去了競技場。", glossary=g) == set()
+    assert run("マリーンブルーの海。", "海藍色的海洋。", glossary=g) == set()
+    assert relevant_glossary(g, "スタークリスタルが光った。") == []
+    # Middle dot separates words; trailing shout ー still matches; particles / kanji boundaries match
+    assert ("glossary_mismatch", "high") in run("クリス・ヴァイスが来た。", "水晶來了。", glossary=g)
+    assert ("glossary_mismatch", "high") in run("「クリスー！」と叫んだ。", "她大喊：「喂！」", glossary=g)
+    assert ("glossary_mismatch", "high") in run("クリスとスタークリスタル。", "她和星辰水晶。", glossary=g)
+    assert ("glossary_mismatch", "high") in run("マリーは微笑んだ。", "她微笑了。", glossary=g)
+    assert not term_in_text("クリス", "スタークリス")
+    assert term_in_text("クリス", "聖騎士クリス")
+    assert [x["source_term"] for x in relevant_glossary(g, "クリス・ヴァイスとスタークリスタル")] == ["クリス"]
+
+
 
 def test_house_punctuation_is_the_same_everywhere():
     from ncte.qa.typeset import typeset
