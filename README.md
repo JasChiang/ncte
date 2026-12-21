@@ -362,6 +362,22 @@ ncte models                                 # 列出伺服器上的模型；預�
 - 伺服器位址可以在設定檔的 `openrouter.local_base_url` 改。
 - 如果要讓部分步驟用 Claude 方案，把 `stage_models` 指到 `claude/sonnet`。
 
+PLaMo 3 Translate（實驗）：用 `config.plamo.example.yaml` 選原生 PFML3 翻譯。先依
+[官方 MLX 說明](https://huggingface.co/pfnet/plamo-3-translate-8b-MLX-4bit)下載模型、安裝其相依套件，
+在模型目錄執行 `python serve.py --model . --trust-remote-code --host 127.0.0.1 --port 18080`，再執行：
+```bash
+ncte --config config.plamo.example.yaml translate 書.epub --limit-units 40
+```
+每個段落送一次純文字翻譯，附本批原文、既有上下文、最多兩段近期譯文與無歧義詞彙表；模型輸出由程式包成
+Pydantic 驗證的段落結果，仍經既有標記檢查與 QA。實際 PFML3 提示與原始譯文保存在請求的 `usage_json.plamo_calls`。
+此格式不會執行通用翻譯 system 指令，也不會產生讀書、審稿或 read-through 分析；要跑這些步驟需另外設定步驟模型。
+振假名移到參考上下文、正文保持完整詞形；原始讀音仍提供給模型。原生格式使用自己的 `translate-plamo/v2` 快取版本，
+不沿用相同模型 ID 的一般 chat 譯文。
+範例只跑 baseline、關閉自動審稿，另用 `workspace/plamo`，不改既有譯文。
+
+只比較原始翻譯、不跑讀書與校稿，可用 `python scripts/bench_plamo.py --help`：讀取 EPUB，產生獨立直翻、
+附近原文、附近原文＋近期譯文＋既有詞彙表三組對照。舊資料庫以唯讀開啟；產物含實際提示、原始輸出、QA、耗時及 HTML 對照。
+
 ### Gemini API 金鑰
 ```bash
 export NCTE_LLM_PROVIDER=gemini            # 或寫進 .env；網頁「設定 → 連線方式」也能切換

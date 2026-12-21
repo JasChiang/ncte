@@ -15,12 +15,25 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
+
+if TYPE_CHECKING:
+    from ..config import Config
+
+
+def translation_prompt(cfg: Config, model: str) -> Prompt:
+    """A native formatter has its own major cache version: chat translations are not reusable as PFML3."""
+    prompt = load_prompt("translate")
+    if cfg.openrouter.local_translation_format == "plamo" and model.startswith("local/"):
+        from .plamo import FORMAT_VERSION
+
+        return replace(prompt, task="translate-plamo", version=FORMAT_VERSION)
+    return prompt
 
 TASKS = ("translate", "scene_analyze", "memory_update", "scene_read", "naming", "review", "verify", "reader",
          "relations",

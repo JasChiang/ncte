@@ -22,7 +22,7 @@ from ..epub.units import InlineSpec, for_model
 from ..errors import ContentBlockedError, EmptyAnswerError, ModelOutputError, RequestRejectedError
 from ..llm.base import LLMClient, LLMRequest, LLMResponse, StructuredMode
 from ..llm.cost import estimate_tokens
-from ..llm.prompt_loader import Prompt, load_prompt
+from ..llm.prompt_loader import Prompt, translation_prompt
 from ..llm.schemas import (
     TranslationBatchOutput,
     TranslationReadThroughOutput,
@@ -262,7 +262,7 @@ class Translator:
         self.model = model
         self.mode: StructuredMode = structured_mode
         self.estimate = estimate
-        self.prompt = prompt or load_prompt("translate")
+        self.prompt = prompt or translation_prompt(cfg, model)
         self.on_downgrade = on_downgrade
 
     def _downgrade(self, msg: str) -> None:

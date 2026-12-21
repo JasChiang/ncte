@@ -30,7 +30,7 @@ from ..errors import (
 from ..library import Book
 from ..llm.base import LLMClient, LLMRequest, LLMResponse, StructuredMode
 from ..llm.cost import Pricing, estimate_request_cost, find_model, latest_snapshot, save_snapshot
-from ..llm.prompt_loader import load_prompt
+from ..llm.prompt_loader import translation_prompt
 from ..memory.db import Transaction, utcnow
 from ..memory.style import load_style, style_payload
 from ..qa.rules import Finding, worst
@@ -407,7 +407,7 @@ class Orchestrator:
         self.log = log
         self.lock = threading.RLock()
         self.notes: list[str] = []
-        self.prompt = load_prompt("translate")
+        self.prompt = translation_prompt(cfg, opts.model)
         self.pricing: Pricing | None = None
         self.stage_pricing: dict[str, Pricing] = {}  # other models some steps use (``openrouter.stage_models``)
         self.translator: Translator | None = None

@@ -1,0 +1,18 @@
+# Experimental native PLaMo translation only. Start the official MLX serve.py separately.
+# Copy to a private config or use: ncte --config config.plamo.example.yaml translate book.epub
+# Do not point this at an existing run's workspace for an A/B test.
+app:
+  workspace: ./workspace/plamo
+  mode: baseline
+openrouter:
+  provider: local
+  model: local/default
+  local_base_url: http://127.0.0.1:18080
+  local_translation_format: plamo
+  temperature: 0
+  max_output_tokens: 2048
+  max_concurrency: 1
+translation:
+  read_through: false
+review:
+  automatic_review: "off"

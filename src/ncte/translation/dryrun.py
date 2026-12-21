@@ -12,7 +12,7 @@ from ..epub.units import match_text
 from ..library import Book
 from ..llm.base import LLMClient
 from ..llm.cost import estimate_tokens
-from ..llm.prompt_loader import load_prompt
+from ..llm.prompt_loader import load_prompt, translation_prompt
 from .cache import glossary_entries, glossary_hash, is_cached, latest_translation, relevant_glossary
 from .context_builder import BODY_KINDS, META_KINDS
 from .orchestrator import RunOptions, make_batches, resolve_pricing
@@ -78,7 +78,7 @@ def dry_run(conn: sqlite3.Connection, cfg: Config, book: Book, opts: RunOptions,
     from .orchestrator import check_reasoning_effort
 
     check_reasoning_effort(cfg, pricing)
-    prompt = load_prompt("translate")
+    prompt = translation_prompt(cfg, opts.model)
     kinds = list(BODY_KINDS) + list(META_KINDS)
     rows = conn.execute(
         f"SELECT * FROM units WHERE book_id=? AND translatable=1 AND kind IN ({','.join('?' * len(kinds))}) "

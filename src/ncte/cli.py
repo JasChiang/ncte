@@ -125,8 +125,13 @@ def _local_client(cfg: Config) -> Any:
     from .llm.local import LocalClient
 
     o = cfg.openrouter
-    return LocalClient(o.local_base_url, models_dir=o.local_models_dir, templates=o.local_chat_templates,
-                       timeout=max(o.timeout_seconds, 1800), max_attempts=o.max_attempts)
+    cls = LocalClient
+    if o.local_translation_format == "plamo":
+        from .llm.plamo import PlamoClient
+
+        cls = PlamoClient
+    return cls(o.local_base_url, models_dir=o.local_models_dir, templates=o.local_chat_templates,
+               timeout=max(o.timeout_seconds, 1800), max_attempts=o.max_attempts)
 
 
 def _primary_client(cfg: Config, *, need_key: bool, log: Callable[[str], None] | None = None) -> Any:

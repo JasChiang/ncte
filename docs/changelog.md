@@ -1429,3 +1429,13 @@ open workspace/eval/<timestamp>/report.html
 - 實測（複製 Claude 整本的工作區 `workspace/exp/kaguya/dialect`，`ncte style auto` 重定體例，再重譯 13 段母親與彩葉對爺爺的台詞，Claude 方案，15 個請求）：體例改成「用冷靜、軟中帶刺的口語，如『可以啊』『不行喔』……不換成臺語」；譯文語氣詞變多（喔、啦、哪、多謝），單句仍不太看得出是方言，彩葉對爺爺換腔也幾乎看不出。重譯另有一句誰打誰譯反（§2834「サンドバックにしてええんか」→「妳打算把我當沙包打」，原譯是對的；直接重譯沒經過校稿）。
 - 測試：提示詞渲染測試通過；1040 passed、2 skipped；ruff、mypy 通過。
 - Codex 第一輪（1b4d5bf）：沒有新的 P1、P2。合併進 main。
+
+## ADR-114 PLaMo 3 Translate 原生翻譯轉接（實驗，2026-11-10 / 2026-12-21 收尾）
+- 新增 `llm/plamo.py`（`PlamoClient`、`pfml_prompt`、`native_source`）：以 `openrouter.local_translation_format: plamo` 啟用 PFML3 原生翻譯格式，逐單元呼叫純文字 completion、再包成經 Pydantic 驗證的 `TranslationBatchOutput` 走既有標記檢查與 QA；實際送出的提示與原始譯文存於 `usage_json.plamo_calls`（`pfml3-v2`）。
+- 振假名處理：送進翻譯正文時保留完整詞形（移除 `《…》` 讀音切字），含讀音的完整原文移到 `context` 保留供參考；`prompt_loader.translation_prompt` 給出獨立快取版本 `translate-plamo/v2`（`orchestrator`、`translator`、`dryrun`、`eval/retranslate` 同步套用）。非 `translate` 步驟與 `read_through` 明確拒絕，不捏造結果。
+- 範例與評測工具：`config.plamo.example.yaml`、`scripts/bench_plamo.py`、`README.md` 與 `docs/decisions.md`（ADR-114）。
+- 2026-11-10 本機實測紀錄（`workspace/exp/plamo-20261110`，Apple M4 Pro、`pfnet/plamo-3-translate-8b-MLX-4bit`）：
+  - NCTE 12 段實際流程煙霧測試（`engine-smoke.log`）：12/12 通過程式 QA、0 failed。
+  - 振假名移入參考上下文後，原本被切字造成的明顯錯譯恢復正常；調整後仍有部分視角與性別問題，尚不足以取代完整讀書／校稿流程。
+  - 兩本對照評測：`eiyu`（舊振假名寫法，100 段）完成 `direct` / `context` / `history_glossary` 三組；`eiyu-native`（振假名移參考，100 段）完成 `direct` 100/100（`context` 與 `history_glossary` 未跑完即中斷）；`adachi`（50 段）完成 `direct` 50/50、`context` 10/50（中斷）。目前測試用 EPUB 未掛載於本機，後續接回硬碟即可用 `scripts/bench_plamo.py` 續跑。
+- 測試：`tests/unit/test_plamo.py`、`tests/integration/test_plamo.py`（11 個，全部離線通過）；ruff、mypy 通過。

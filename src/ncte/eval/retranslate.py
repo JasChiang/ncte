@@ -24,7 +24,7 @@ from ..config import Config
 from ..errors import FatalAPIError, LLMError
 from ..llm.base import MODEL_PARAMS, LLMClient
 from ..llm.cost import Pricing, estimate_request_cost
-from ..llm.prompt_loader import load_prompt
+from ..llm.prompt_loader import translation_prompt
 from ..translation.translator import Translator
 from .fix_check import FixCase, FixSet, _Costs, pricing_for, reasoning_for, run_model
 
@@ -84,7 +84,7 @@ def retranslate(fs: FixSet, cfg: Config, client: LLMClient, model: str, pricing:
     """Each case through the translator; returns the set with each ``after`` replaced by the new text (cases that
     failed are left out) and what it cost. Stops when what was spent reaches the budget."""
     MODEL_PARAMS[model] = set(pricing.supported_parameters)
-    prompt = load_prompt("translate")
+    prompt = translation_prompt(cfg, model)
     rec = _Costs(pricing)
 
     def est(p: dict[str, Any], out_chars: int) -> float:
