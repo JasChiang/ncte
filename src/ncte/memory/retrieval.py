@@ -145,6 +145,10 @@ def memory_context(conn: sqlite3.Connection, book_id: str, *, scene: sqlite3.Row
             examples.append(item)
         card = {"character_id": c["id"], "name_ja": v["name_ja"], "name_zh": v["name_zh"],
                 "aliases_ja": v["aliases_ja"], "speech_profile": prof, "verified_examples": examples}
+        off_ex = [{"ja": e["ja_text"], "zh": e["zh_text"]} for e in vis.visible_official_examples(
+            conn, c["id"], horizon, limit=COMPACT_EXAMPLES if compact else 3, book_id=book_id)]
+        if off_ex:
+            card["official_examples"] = off_ex
         if said.get(v["name_ja"]):
             card["readings"] = said[v["name_ja"]]
         if v.get("gender"):

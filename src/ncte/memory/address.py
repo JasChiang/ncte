@@ -138,8 +138,8 @@ def upsert(conn: sqlite3.Connection, book_id: str, speaker: str, addressee: str,
         sets.update(last_book_id=book_id, last_ordinal=ordinal)
     if certainty == "explicit" and row["certainty"] != "explicit" and row["origin"] != "human":
         sets["certainty"] = "explicit"
-    # a rendering from a better source replaces a weaker one (glossary < llm < naming < human); human is final
-    rank = {None: 0, "glossary": 1, "llm": 2, "naming": 3, "human": 4}
+    # a rendering from a better source replaces a weaker one (glossary < llm < naming < official < human); human is final
+    rank = {None: 0, "glossary": 1, "llm": 2, "naming": 3, "official": 4, "human": 5}
     if form_zh and rank.get(origin, 0) >= rank.get(row["zh_origin"], 0) and row["zh_origin"] != "human":
         sets.update(form_zh=form_zh, zh_origin=origin)
     if note and not row["note"]:
@@ -169,7 +169,7 @@ def decided_variants(conn: sqlite3.Connection, speaker: str, addressee: str, for
         (speaker, addressee, form, *DECIDED)) if variant_key(r["form_ja"]) == key][:3]
 
 
-DECIDED = ("human", "naming")
+DECIDED = ("human", "official", "naming")
 # ADR-037: what the second look said a form in someone's line is. A quote of what others call him (「閣下と呼んでいた奴」)
 # or a word that only looks like a name (「欲張り最強セット」) is not how the speaker calls anyone: never given onwards.
 USAGES = ("address", "mention", "self", "quoted", "unrelated")

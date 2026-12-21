@@ -328,6 +328,8 @@ def translate(
     force: Annotated[bool, typer.Option("--force", help="Ignore translation cache")] = False,
     fresh: Annotated[bool, typer.Option("--fresh", help="Ask the post-read steps afresh: no answers from earlier runs "
                                                        "to identical requests (ADR-094)")] = False,
+    read_only: Annotated[bool, typer.Option("--read-only", help="Read, verify, relations, impressions, house style, "
+                                            "terms and naming only — stop before translating (ADR-116, build series memory)")] = False,
     fake: Annotated[bool, typer.Option("--fake", help="Use offline FakeLLM (NOT a real translation)")] = False,
     reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort",
                                                          help="low | medium | high … (model-dependent); default = the model's own")] = None,
@@ -344,9 +346,12 @@ def translate(
     book = _book(epub, auto_import=True)
     opts = RunOptions(mode=mode or cfg.app.mode, model=model or cfg.openrouter.model,
                       budget_usd=cfg.openrouter.per_book_budget_usd if budget_usd is None else budget_usd,
-                      unit_ids=unit_id or None, force=force, limit=limit_units, client="fake" if fake else cfg.openrouter.provider)
+                      unit_ids=unit_id or None, force=force, limit=limit_units,
+                      client="fake" if fake else cfg.openrouter.provider, read_only=read_only)
     if opts.mode not in ("baseline", "context"):
         raise NCTEError("--mode must be baseline or context")
+    if opts.read_only and opts.mode != "context":
+        raise NCTEError("--read-only requires --mode context")
     if dry_run:
         from .translation.dryrun import dry_run as do_dry
 

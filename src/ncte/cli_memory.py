@@ -1295,6 +1295,85 @@ def names_sync(epub: Annotated[str, typer.Argument()]) -> None:
     typer.echo(f"{n} duplicate characters merged")
 
 
+# --------------------------------------------------------------------------- official Chinese edition (ADR-116)
+official_app = typer.Typer(help="Official Chinese edition alignment, naming extraction and voice examples (ADR-116).",
+                           no_args_is_help=True)
+app.add_typer(official_app, name="official")
+
+
+@official_app.command("import")
+def official_import(
+    epub: Annotated[str, typer.Argument(help="Japanese source EPUB or book id (must be imported first)")],
+    zh_epub: Annotated[Path, typer.Argument(help="Official Traditional Chinese EPUB for the same volume")],
+    extract: Annotated[bool, typer.Option("--extract", help="Also run LLM extraction of official names & address terms")] = False,
+    model: Annotated[str | None, typer.Option("--model", help="Model id for extraction")] = None,
+    budget_usd: Annotated[float, typer.Option("--budget-usd")] = 2.0,
+    fake: Annotated[bool, typer.Option("--fake", help="Use offline FakeLLM for extraction")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Align an official Chinese EPUB to an imported Japanese book and capture character voice examples."""
+    from .analysis.official import align_official_epub, extract_official_naming
+
+    book = _book(epub, auto_import=True)
+    res: dict[str, Any] = align_official_epub(state.conn, book.id, zh_epub)
+    if extract:
+        cfg = state.cfg
+        client = make_client(cfg, fake=fake, log=typer.echo)
+        res["extract"] = extract_official_naming(state.conn, cfg, book, client, model=model, budget_usd=budget_usd,
+                                                 log=typer.echo)
+    if as_json:
+        echo_json(res)
+        return
+    typer.echo(f"aligned {res['aligned']}/{res['ja_units']} Japanese units with 「{res['official_title']}」 "
+               f"({res['zh_units']} Chinese units); voice examples: {res['voice_examples']}")
+    if "extract" in res:
+        ex = res["extract"]
+        typer.echo(f"  extracted: names {ex['names_applied']} (rejected {ex['names_rejected']}), "
+                   f"address {ex['address_applied']} (rejected {ex['address_rejected']})")
+
+
+@official_app.command("extract")
+def official_extract(
+    epub: Annotated[str, typer.Argument(help="Japanese source EPUB or book id")],
+    model: Annotated[str | None, typer.Option("--model")] = None,
+    budget_usd: Annotated[float, typer.Option("--budget-usd")] = 2.0,
+    chunk_size: Annotated[int, typer.Option("--chunk-size")] = 50,
+    fake: Annotated[bool, typer.Option("--fake")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Extract official names, address terms and self-reference forms from an aligned official Chinese edition."""
+    from .analysis.official import extract_official_naming
+
+    book = _book(epub)
+    cfg = state.cfg
+    client = make_client(cfg, fake=fake, log=typer.echo)
+    res = extract_official_naming(state.conn, cfg, book, client, model=model, budget_usd=budget_usd,
+                                  chunk_size=chunk_size, log=typer.echo)
+    if as_json:
+        echo_json(res)
+        return
+    typer.echo(f"official extract ({res['chunks']} chunks): names {res['names_applied']} (rejected {res['names_rejected']}), "
+               f"address {res['address_applied']} (rejected {res['address_rejected']}), voice examples {res['voice_examples']}")
+
+
+@official_app.command("status")
+def official_status_cmd(
+    epub: Annotated[str, typer.Argument(help="Japanese source EPUB or book id")],
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show official edition alignment and extracted official terminology counts for a book."""
+    from .analysis.official import official_status
+
+    book = _book(epub)
+    st = official_status(state.conn, book.id)
+    if as_json:
+        echo_json(st)
+        return
+    typer.echo(f"aligned={st['aligned']} title={st['official_title']} units={st['aligned_units']} "
+               f"official_glossary={st['official_glossary']} official_address={st['official_address']} "
+               f"voice_examples={st['voice_examples']}")
+
+
 # --------------------------------------------------------------------------- local web UI
 @app.command()
 def gui(port: Annotated[int, typer.Option("--port")] = 8780,

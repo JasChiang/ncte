@@ -27,7 +27,14 @@ from ..analysis.memory_update import apply_memory_update, build_memory_payload
 from ..analysis.naming import apply_naming, auto_settle, build_naming_payload, model_view, pending
 from ..analysis.scene import apply_scene_analysis, build_analysis_payload, forget_scene_cards, get_scene
 from ..analysis.split_read import MIN_PART, _label, call_in_parts, even_parts, merge_outputs, subset_payload
-from ..errors import ContentBlockedError, EmptyAnswerError, FatalAPIError, LLMError, ModelOutputError
+from ..errors import (
+    ContentBlockedError,
+    EmptyAnswerError,
+    FatalAPIError,
+    LLMError,
+    ModelOutputError,
+    NCTEError,
+)
 from ..llm.prompt_loader import load_prompt
 from ..llm.schemas import MemoryUpdateOutput, NamingOutput, SceneAnalysisOutput, VerifyOutput
 from ..memory.db import Transaction, utcnow
@@ -274,6 +281,11 @@ class ContextOrchestrator(Orchestrator):
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (self.book.id, self.run_id, stage, self.book.id, seq, status, json.dumps(cp), utcnow()))
 
+        if self.opts.read_only:
+            # ADR-116: build series memory (read, verify, relations, impressions, house style, terms, naming) and stop
+            self.conn.execute(
+                "UPDATE jobs SET status='skipped', checkpoint_json=?, updated_at=? WHERE run_id=? AND stage='translate'",
+                (json.dumps({"read_only": True}), utcnow(), self.run_id))
         if self.cfg.context.read_first and not self.opts.unit_ids:
             for stage in ("verify", "relations", "impressions", "house_style"):
                 add(stage, len(scene_ids))
@@ -281,12 +293,13 @@ class ContextOrchestrator(Orchestrator):
                 add("terms", len(scene_ids))
             if self.cfg.context.gender_gaps:
                 add("gender_gaps", len(scene_ids))
-        if self.cfg.context.false_friends and not self.opts.unit_ids:
-            add("false_friends", len(scene_ids) + 1)
-        if self.cfg.context.proofread and not self.opts.unit_ids:
-            add("proofread", len(scene_ids) + 1)
-        if self.cfg.context.reader_pass and not self.opts.unit_ids:
-            add("reader", len(scene_ids) + 1)
+        if not self.opts.read_only:
+            if self.cfg.context.false_friends and not self.opts.unit_ids:
+                add("false_friends", len(scene_ids) + 1)
+            if self.cfg.context.proofread and not self.opts.unit_ids:
+                add("proofread", len(scene_ids) + 1)
+            if self.cfg.context.reader_pass and not self.opts.unit_ids:
+                add("reader", len(scene_ids) + 1)
         if self.cfg.context.read_first and self.cfg.context.naming != "off" and not self.opts.unit_ids:
             # naming is a whole-volume step; retranslating chosen units keeps the existing renderings
             add("naming", len(scene_ids))
@@ -553,6 +566,8 @@ class ContextOrchestrator(Orchestrator):
             scenes = [r["target_id"] for r in self.conn.execute(
                 "SELECT target_id FROM jobs WHERE run_id=? AND stage IN ('scene_analyze','memory_update') "
                 "GROUP BY target_id ORDER BY MIN(seq)", (self.run_id,))]
+        if self.opts.read_only and not self.cfg.context.read_first:
+            raise NCTEError("--read-only requires context.read_first = true")
         if self.cfg.context.read_first:
             self.read_pass(scenes)
             if not self._stop_reason:
@@ -570,6 +585,12 @@ class ContextOrchestrator(Orchestrator):
             if self._stop_reason or not self.naming_pass():
                 return
             self.style_follows_naming()
+            if self.opts.read_only:
+                from ..analysis.official import refresh_official_voice_examples
+
+                with self.lock, Transaction(self.conn):
+                    refresh_official_voice_examples(self.conn, self.book.id)
+                return
             self.translate_pass(scenes)
         else:
             self.interleaved(scenes)

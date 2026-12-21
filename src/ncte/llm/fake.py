@@ -185,6 +185,10 @@ def default_speaker_lookback(payload: dict[str, Any], req: LLMRequest) -> dict[s
     return {"lines": [{"ref": x["ref"], "speaker": x.get("speaker"), "reason": ""} for x in payload.get("lines", [])]}
 
 
+def default_official_extract(payload: dict[str, Any], req: LLMRequest) -> dict[str, Any]:
+    return {"names": [], "address": []}
+
+
 DEFAULTS: dict[str, Responder] = {
     "translate": default_translate,
     "scene_analyze": default_scene_analyze,
@@ -205,6 +209,7 @@ DEFAULTS: dict[str, Responder] = {
     "fix_check": default_fix_check,
     "terms": default_terms,
     "false_friends": default_false_friends,
+    "official_extract": default_official_extract,
 }
 
 

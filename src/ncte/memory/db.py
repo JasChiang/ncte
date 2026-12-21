@@ -786,6 +786,40 @@ CREATE TABLE same_word_asked (
     PRIMARY KEY (card_id, other_id, unit_id)
 );
 """),
+    (40, "official Chinese edition alignment and character voice examples for half-translated series (ADR-116)", """
+CREATE TABLE official_editions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL UNIQUE REFERENCES books(id),
+    source_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    title TEXT,
+    aligned_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE official_alignments (
+    book_id TEXT NOT NULL REFERENCES books(id),
+    unit_id TEXT NOT NULL REFERENCES units(id),
+    ordinal INTEGER NOT NULL,
+    zh_text TEXT NOT NULL,
+    zh_href TEXT,
+    zh_index INTEGER NOT NULL,
+    score REAL NOT NULL,
+    PRIMARY KEY (book_id, unit_id)
+);
+CREATE INDEX idx_official_alignments_book_ord ON official_alignments(book_id, ordinal);
+CREATE TABLE official_voice_examples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL REFERENCES books(id),
+    character_id TEXT NOT NULL REFERENCES characters(id),
+    unit_id TEXT NOT NULL REFERENCES units(id),
+    ordinal INTEGER NOT NULL,
+    ja_text TEXT NOT NULL,
+    zh_text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(character_id, unit_id)
+);
+CREATE INDEX idx_official_voice_char ON official_voice_examples(character_id);
+"""),
 ]
 # migrations that rebuild a table other tables refer to: run with foreign keys off (they cannot be switched inside a
 # transaction), checked before committing

@@ -588,6 +588,30 @@ class FalseFriendsOutput(_M):
     words: list[FalseFriend]
 
 
+# ------------------------------------------------------------------ official edition extraction (ADR-116)
+class OfficialNameItem(_M):
+    ja: str
+    zh: str
+    category: Literal["character", "place", "organization", "item", "skill", "term"] = "term"
+    unit_id: str
+    note: str = ""
+
+
+class OfficialAddressItem(_M):
+    speaker_ref: str
+    addressee_ref: str | None = None
+    form_ja: str
+    form_zh: str
+    is_self: bool = False
+    unit_id: str
+    note: str = ""
+
+
+class OfficialExtractOutput(_M):
+    names: list[OfficialNameItem] = Field(default_factory=list)
+    address: list[OfficialAddressItem] = Field(default_factory=list)
+
+
 SCHEMAS: dict[str, type[BaseModel]] = {
     "translate": TranslationBatchOutput,
     "scene_analyze": SceneAnalysisOutput,
@@ -607,6 +631,7 @@ SCHEMAS: dict[str, type[BaseModel]] = {
     "fix_check": FixCheckOutput,
     "terms": TermsOutput,
     "false_friends": FalseFriendsOutput,
+    "official_extract": OfficialExtractOutput,
 }
 
 

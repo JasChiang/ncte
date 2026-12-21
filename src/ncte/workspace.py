@@ -28,7 +28,8 @@ from .series import ensure_series
 
 # tables whose rows belong to one book (used when splitting a legacy multi-book database)
 _BOOK_TABLES = ("jobs", "llm_requests", "qa_findings", "utterances", "memory_rejections", "entity_links", "entities",
-                "same_word_asked", "facts", "chapter_summaries", "prop_states", "scene_overrides", "scenes", "units", "resources",
+                "same_word_asked", "official_voice_examples", "official_alignments", "official_editions",
+                "facts", "chapter_summaries", "prop_states", "scene_overrides", "scenes", "units", "resources",
                 "glossary", "characters", "runs")  # dependents first (foreign keys)
 
 
@@ -306,6 +307,9 @@ _MOVE_PLAN: list[tuple[str, str, bool]] = [
     ("utterances", "book_id=:b", False),
     ("speaker_hypotheses", "utterance_id IN (SELECT id FROM utterances WHERE book_id=:b)", True),
     ("speech_examples", "unit_id IN (SELECT id FROM units WHERE book_id=:b)", True),
+    ("official_editions", "book_id=:b", True),
+    ("official_alignments", "book_id=:b", False),
+    ("official_voice_examples", "book_id=:b", True),
     ("facts", "book_id=:b", False), ("chapter_summaries", "book_id=:b", True), ("prop_states", "book_id=:b", True),
     ("memory_rejections", "book_id=:b", True), ("qa_findings", "book_id=:b", True),
 ]

@@ -102,7 +102,7 @@ def build_naming_payload(conn: sqlite3.Connection, book_id: str, *, definitions:
     names = []
     for g in rows:
         term = g["source_term"]
-        if g["category"] not in NAME_CATEGORIES or g["verified"] or g["origin"] == "user" or term in done:
+        if g["category"] not in NAME_CATEGORIES or g["verified"] or g["origin"] in ("user", "official") or term in done:
             continue
         pat = term_pattern(term)
         hits = [(o, raw) for o, t, raw in texts if pat.search(t)]
@@ -132,7 +132,7 @@ def build_naming_payload(conn: sqlite3.Connection, book_id: str, *, definitions:
     address = []
     from ..memory.address import _PRONOUNS, NOT_USED, decided_variants, usage_of
 
-    for a in conn.execute(f"SELECT * FROM address_terms WHERE {where} AND (zh_origin IS NULL OR zh_origin!='human') "
+    for a in conn.execute(f"SELECT * FROM address_terms WHERE {where} AND (zh_origin IS NULL OR zh_origin NOT IN ('human','official')) "
                           "AND uses>0 AND (book_id=? OR last_book_id=?) ORDER BY uses DESC", (*ids, book_id, book_id)):
         if str(a["id"]) in done_a or usage_of(conn, a) in NOT_USED or a["speaker_id"] == a["addressee_id"]:
             continue  # nothing to render for a quote of others / a look-alike word; one's own name is the name's
@@ -341,7 +341,7 @@ def _set_full_names(conn: sqlite3.Connection, book_id: str, term: str, old_zh: s
         return "·".join(zh_parts)
 
     for r in conn.execute(f"SELECT id, source_term, target_term FROM glossary WHERE {SERIES_SCOPE} AND verified=0 "
-                          "AND origin!='user' AND instr(source_term, ?) > 0", (book_id, term)).fetchall():
+                          "AND origin NOT IN ('user','official') AND instr(source_term, ?) > 0", (book_id, term)).fetchall():
         new = swap(r["source_term"], r["target_term"])
         if new:
             conn.execute("UPDATE glossary SET target_term=?, origin='naming', updated_at=? WHERE id=?",
@@ -366,16 +366,16 @@ def _sync_address(conn: sqlite3.Connection, book_id: str, term: str, old_zh: str
         if len(old) < 2 or old == new:  # a one-character rendering is too common to replace inside others
             continue
         for r in conn.execute("SELECT id, form_zh FROM address_terms WHERE book_id=? AND instr(form_ja, ?) > 0 AND "
-                              "instr(form_zh, ?) > 0 AND COALESCE(zh_origin, '') != 'human'",
+                              "instr(form_zh, ?) > 0 AND COALESCE(zh_origin, '') NOT IN ('human','official')",
                               (book_id, ja, old)).fetchall():
             conn.execute("UPDATE address_terms SET form_zh=?, updated_at=? WHERE id=?",
                          (r["form_zh"].replace(old, new), utcnow(), r["id"]))
 
 
 def _set_name(conn: sqlite3.Connection, book_id: str, term: str, zh: str, *, human: bool = False) -> None:
-    """Change a glossary rendering (never one a human set unless ``human``) and the character's display name."""
+    """Change a glossary rendering (never one a human or official edition set unless ``human``) and the character's display name."""
     g = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?", (book_id, term)).fetchone()
-    if g is None or (not human and (g["verified"] or g["origin"] == "user")):
+    if g is None or (not human and (g["verified"] or g["origin"] in ("user", "official"))):
         return
     _set_full_names(conn, book_id, term, g["target_term"], zh)
     if human:

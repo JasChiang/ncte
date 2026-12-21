@@ -147,12 +147,15 @@ def fold_card_records(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> N
     for col in ("card_id", "other_id"):  # where a word two cards had was given (ADR-111): follows the kept card
         conn.execute(f"UPDATE OR IGNORE same_word_asked SET {col}=? WHERE {col}=?", (keep_id, drop_id))
     conn.execute("DELETE FROM same_word_asked WHERE card_id=? OR other_id=? OR card_id=other_id", (drop_id, drop_id))
+    conn.execute("UPDATE OR IGNORE official_voice_examples SET character_id=? WHERE character_id=?", (keep_id, drop_id))
+    conn.execute("DELETE FROM official_voice_examples WHERE character_id=?", (drop_id,))
 
 
 def forget_card_records(conn: sqlite3.Connection, cid: str) -> None:
     conn.execute("DELETE FROM character_forms WHERE character_id=?", (cid,))
     conn.execute("DELETE FROM character_notes WHERE character_id=?", (cid,))
     conn.execute("DELETE FROM same_word_asked WHERE card_id=? OR other_id=?", (cid, cid))
+    conn.execute("DELETE FROM official_voice_examples WHERE character_id=?", (cid,))
 
 
 OTHER_PERSON = "另一人"  # the label of a card for someone of another time whose time the model did not give
@@ -338,12 +341,38 @@ def set_glossary(conn: sqlite3.Connection, book_id: str, source: str, target: st
     return {"previous": None, "version": 1}
 
 
+def set_official_glossary(conn: sqlite3.Connection, book_id: str, source: str, target: str, *,
+                          category: str = "term", first_unit_id: str | None = None,
+                          note: str | None = None) -> bool:
+    """Record an official-edition rendering (ADR-116): priority user > official > model.
+    Never overwrites a human decision (origin='user'); supersedes automatic/model entries and marks verified=1."""
+    from .entities import ensure_entity
+
+    row = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",
+                       (book_id, source)).fetchone()
+    if row is not None:
+        if row["origin"] == "user":
+            return False
+        conn.execute("UPDATE glossary SET target_term=?, category=?, verified=1, origin='official', "
+                     "version=version+1, first_unit_id=COALESCE(first_unit_id, ?), note=?, updated_at=? WHERE id=?",
+                     (target, category or row["category"], first_unit_id, note or row["note"], utcnow(), row["id"]))
+    else:
+        conn.execute("INSERT INTO glossary(book_id, source_term, target_term, category, verified, origin, "
+                     "first_unit_id, note, updated_at) VALUES (?,?,?,?,1,'official',?,?,?)",
+                     (book_id, source, target, category, first_unit_id, note, utcnow()))
+    ensure_entity(conn, book_id, source)
+    if category == "character":
+        conn.execute(f"UPDATE characters SET display_name_zh=?, updated_at=? WHERE {SERIES_SCOPE} "
+                     "AND canonical_name=?", (target, utcnow(), book_id, source))
+    return True
+
+
 def note_false_friend(conn: sqlite3.Connection, book_id: str, source: str, target: str, note: str, *,
                       first_unit_id: str | None = None) -> bool:
     """A kanji word the model found to read otherwise in Taiwan Chinese: its rendering as a glossary term, unverified
-    and marked as the model's, with why. A person's entry and a name are left as they are. True when written."""
+    and marked as the model's, with why. A person's entry, official entry and a verified name are left as they are."""
     row = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?", (book_id, source)).fetchone()
-    if row is not None and (row["verified"] or row["category"] == "character"):
+    if row is not None and (row["verified"] or row["category"] == "character" or row["origin"] in ("user", "official")):
         return False
     if row is not None:
         conn.execute("UPDATE glossary SET target_term=?, note=?, origin='model', version=version+1, updated_at=? "

@@ -89,6 +89,21 @@ def visible_examples(conn: sqlite3.Connection, character_id: str, horizon: int, 
     return rows[:limit]
 
 
+def visible_official_examples(conn: sqlite3.Connection, character_id: str, horizon: int, limit: int = 3, *,
+                              book_id: str | None = None) -> list[sqlite3.Row]:
+    """Representative official Chinese lines for ``character_id`` strictly before ``(book_id, horizon)`` (ADR-116)."""
+    vols = volumes(conn)
+    rows = conn.execute(
+        "SELECT * FROM official_voice_examples WHERE character_id=?", (character_id,)).fetchall()
+    hz = pos(conn, book_id, horizon) if book_id else (float("inf"), horizon)
+    if book_id is None:
+        rows = [r for r in rows if r["ordinal"] < horizon]
+    else:
+        rows = [r for r in rows if _p(r, vols, "book_id", "ordinal") < hz]
+    rows.sort(key=lambda r: tuple(-x for x in _p(r, vols, "book_id", "ordinal")))
+    return rows[:limit]
+
+
 def profile_at(conn: sqlite3.Connection, character_id: str, horizon: int, book_id: str) -> dict[str, Any]:
     """A card's speech profile from its verified lines before ``horizon`` of ``book_id`` — placed in the series: the
     card's stored profile is of every line, a later volume's too (a card of volume 1 named in volume 2 has both)."""

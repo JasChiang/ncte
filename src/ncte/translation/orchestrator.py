@@ -76,6 +76,7 @@ class RunOptions:
     impressions_only: bool = False  # `ncte names impressions` (ADR-045, a book already read)
     terms_only: bool = False  # `ncte names terms` (ADR-069, a book already read)
     rebreak_only: bool = False  # `ncte scenes --rebreak`: choose the scene breaks again (ADR-036; books cut before it)
+    read_only: bool = False  # ADR-116: read, verify, relations, impressions, house style, terms, naming — stop before translating
 
 
 @dataclass
@@ -724,7 +725,7 @@ class Orchestrator:
             self.prepare()
             o = self.opts  # a run that sends texts back to the translator settles their checks before it ends
             fixing = not (o.naming_only or o.gender_only or o.house_style_only or o.relations_only or o.verify_only
-                          or o.rebreak_only or o.impressions_only or o.terms_only)
+                          or o.rebreak_only or o.impressions_only or o.terms_only or o.read_only)
             if self.opts.review_only:
                 self.review_existing()
             elif self.opts.naming_only:
