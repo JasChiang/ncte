@@ -98,9 +98,10 @@ def key_status(env_path: Path, provider: str = "openrouter") -> dict[str, Any]:
     return {"provider": provider, "set": bool(key), "hint": f"…{key[-4:]}" if key else None, "file": str(env_path.resolve())}
 
 
-AGY_DISABLED_ZH = ("Antigravity（agy）已停用：Google 的 Antigravity 常見問題（2026-10-16 論壇工作人員確認）說明，"
-                   "無頭模式 agy -p 只能用在你自己的腳本與 CI；包在第三方程式或應用程式裡不受消費者方案支援，"
-                   "可能導致帳號停權。NCTE 就是這樣的應用程式。請改用「Gemini API（Google AI Studio 金鑰）」或其他連線方式。")
+AGY_DISABLED_ZH = ("直接把 Antigravity（agy）當成後端模型代理的連線方式已停用：Google 最新的 Antigravity 條款與常見問題"
+                   "（https://antigravity.google/terms）雖允許執行未修改的 agy -p 與 MCP／Skill，但明確禁止把 Antigravity "
+                   "改造成外部迴圈或推論後端的 raw model proxy。若要合規用 Antigravity 翻譯，請改用 `agy mcp add ncte -- ncte mcp` "
+                   "讓 agy 透過 MCP 與 ncte-translate skill 自主逐題完成；或改用「Gemini API（Google AI Studio 金鑰）」／其他連線方式。")
 
 
 def local_status(base_url: str | None = None) -> dict[str, Any]:

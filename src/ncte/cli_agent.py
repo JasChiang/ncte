@@ -27,12 +27,14 @@ def _echo(data: object) -> None:
 @agent_app.command("start")
 def agent_start(epub: Annotated[str, typer.Argument(help="Source EPUB (DRM-free)")], workspace: WS,
                 limit_units: Annotated[int | None, typer.Option("--limit-units",
-                                                                help="Only the first N paragraphs")] = None) -> None:
+                                                                help="Only the first N paragraphs")] = None,
+                read_only: Annotated[bool, typer.Option("--read-only",
+                                                        help="Build series memory only and stop before translating")] = False) -> None:
     """Import the book and start the engine in the background. Then answer tasks with `next` / `submit`."""
     from .agent import runner
 
-    pid = runner.start_detached(workspace, Path(epub).expanduser().resolve(), limit=limit_units)
-    _echo({"started": True, "pid": pid, "next": f"ncte agent next -w {workspace}"})
+    pid = runner.start_detached(workspace, Path(epub).expanduser().resolve(), limit=limit_units, read_only=read_only)
+    _echo({"started": True, "pid": pid, "read_only": read_only, "next": f"ncte agent next -w {workspace}"})
 
 
 @agent_app.command("resume")
@@ -51,11 +53,13 @@ def agent_resume(workspace: WS) -> None:
 def agent_serve(workspace: WS, epub: Annotated[str | None, typer.Option("--epub")] = None,
                 book: Annotated[str | None, typer.Option("--book")] = None,
                 limit_units: Annotated[int | None, typer.Option("--limit-units")] = None,
-                run_id: Annotated[str | None, typer.Option("--run-id")] = None) -> None:
+                run_id: Annotated[str | None, typer.Option("--run-id")] = None,
+                read_only: Annotated[bool, typer.Option("--read-only")] = False) -> None:
     """The engine process (started by `start`)."""
     from .agent import runner
 
-    out = runner.serve(workspace, epub, book_ref=book, limit=limit_units, run_id=run_id, log=typer.echo)
+    out = runner.serve(workspace, epub, book_ref=book, limit=limit_units, run_id=run_id, read_only=read_only,
+                       log=typer.echo)
     typer.echo(f"run finished: {out.get('status')}")
 
 

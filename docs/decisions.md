@@ -1066,3 +1066,26 @@
   4. 真正送出的 PFML3 提示、原始譯文、usage、結束原因另記在請求的 `usage_json.plamo_calls`（`native_format: pfml3-v2`），避免把程式包裝的 JSON 誤認為模型產生的 JSON。
   5. 快取用獨立 major 版本 `translate-plamo/v2`（原生 formatter 版本），不因模型 ID 相同就沿用一般 chat 譯文；dry-run、正式翻譯及重譯評測使用同一版本。
 - 限制：不承諾模型遵循原本 system 裡的翻譯體例或 QA 更正指令；Pydantic 只驗結構、QA 只查程式規則，都不代表語義正確。輸入及輸出上限由伺服器檢查，不任意丟棄上下文；失敗依既有流程保留原文。模型品質及接法以本輪真書對照為準（changelog、`workspace/exp/plamo-20261110`）。
+
+## ADR-115（2026-12-21）：譯名檢查與快取相關術語排除長片假名詞內部的子字串誤報
+- 背景：真書抽測（《魔石グルメ》序章＋前兩章）裡，`glossary_mismatch` 以單純子字串比對原文，導致「スタークリスタル」被判定出現人名「クリス」（14 次誤報）；若該人名已驗證（人工或官方譯名），會升級成高嚴重度並阻擋驗收。
+- 決定：
+  1. 在 `qa/rules.py` 新增 `term_in_text(term, text)`：若詞首為片假名字母，前面不可緊接片假名字母或長音記號（`ー`／`ｰ`）；若詞尾為片假名字母或長音記號，後面不可緊接片假名字母，也不可緊接「長音＋片假名字母」（因此 `スタークリスタル`、`スタークリス`、`クリスタル`、`アリーナス`、`マリーン` 不誤觸；但間隔號 `クリス・ヴァイス`、拉長呼喊 `クリスー！`、接助詞 `マリーは` 與漢字前綴 `聖騎士クリス` 仍正常命中）。
+  2. `qa/rules.py` 的 `in_source`／`rendered` 與 `translation/cache.py` 的 `relevant_glossary` 一致改用 `term_in_text`，避免無關段落因改譯名而白失效或誤注入術語。
+- 限制：人名直接黏著另一個片假名詞的罕見寫法（如「クリスママ」）不會命中程式檢查，留給對照校稿處理。
+
+## ADR-116（2026-12-21）：官方中文版出到一半的系列——只讀模式、日中對齊抽譯名與角色口吻範例
+- 背景：許多輕小說系列前幾集已有官方繁體中文版，讀者只想建立系列記憶並從未代理的新一集開始翻，同時沿用官方譯名、稱呼與角色口吻。
+- 決定：
+  1. **只讀模式（`--read-only`）**：`RunOptions.read_only`、`ncte translate --mode context --read-only`、`ncte agent start --read-only` 與 MCP `ncte_start(..., read_only=True)`。在 `context.read_first` 下完整執行讀場景、覆核、性別補問、關係、印象、體例、術語與定名後即停止，跳過翻譯、同形詞、校稿與讀者檢查，結束狀態為 `completed`。
+  2. **日中段落對齊（Migration 40、`analysis/official.py`）**：新增 `official_editions`、`official_alignments`、`official_voice_examples`（並納入 `fold_card_records`、`forget_card_records` 與 `workspace.move_book`）。`align_official_epub` 以安全 EPUB 解析讀取官方中文版，並以結構感知的帶狀 DP（標題、引號對話、字數比例、數字／拉丁／漢字錨點、相對位置與缺口罰分）逐段對齊，只保留分數 ≥ 0.45 的配對。
+  3. **官方譯名與稱呼抽取（`prompts/official_extract/v1.md`、`OfficialExtractOutput`）**：模型從對齊段落抽出專有名詞、稱呼與自稱；程式逐字檢查日文與中文兩邊皆存在於所引段落後才寫入（否則拒絕）。詞彙表標 `origin='official'`、`verified=1`，稱呼標 `zh_origin='official'`；優先序為 **`user`/`human` > `official` > 模型／自動定名**，官方條目不再被定名或同形詞步驟覆寫。
+  4. **官方口吻範例**：`refresh_official_voice_examples` 依 `utterances × official_alignments` 為角色挑選分散全書的代表台詞；`visibility.visible_official_examples` 依系列位置防劇透地附在後續集數的人物卡 `characters[].official_examples`（`prompts/translate/v1.md` 條件區塊說明）。
+  5. CLI：`ncte official import BOOK ZH_EPUB [--extract]`、`ncte official extract BOOK`、`ncte official status BOOK`；MCP 新增 `ncte_official_import`、`ncte_official_status`。
+
+## ADR-117（2026-12-21）：Antigravity（`agy`）改採條款明文允許的 MCP + Skill 原生 Agent 整合
+- 背景：2026-12 查證 Google Antigravity 最新官方 [Terms of Service](https://antigravity.google/terms) 與 [FAQ](https://antigravity.google/docs/faq.md)：條款已放寬為明確允許執行未修改的 `agy -p`、當作 tool／subagent、以及透過 MCP／skills／custom agents 擴充（且違規僅停用 Antigravity 存取、附申訴管道、不影響個人 Google 帳號），但仍明確禁止「把 Antigravity harness 改造成外部 agent loop 或推論後端的 raw model proxy」。
+- 決定：
+  1. 維持停用直接把 `agy` 當成後端模型代理的 `NCTE_LLM_PROVIDER=agy`（避開 raw model proxy 灰線），更新 `AGY_DISABLED`／`AGY_DISABLED_ZH` 與 `README.md` 反映最新條款，指引使用者改用 MCP + Skill 或 Gemini API。
+  2. 補齊 Antigravity 原生 MCP + Skill 整合：在 repo 內放 `.agents/skills/ncte-translate/SKILL.md` 供 `agy` 自動發現、同步更新 `skills/ncte-translate/SKILL.md`、`ncte_next_task` 加入最長 5 秒輪詢等待減少空轉輪次，並新增 `read_only` 與官方中文版 MCP 工具。
+  3. 本機實測以未修改的 `agy 1.6.1`（`gemini-4-hydrogen-medium`）搭配 `agy mcp add ncte` 完成 `tests/fixtures/basic.epub` 端到端翻譯與匯出（詳見 `docs/changelog.md`）。

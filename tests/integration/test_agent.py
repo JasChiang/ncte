@@ -110,7 +110,25 @@ def test_the_mcp_tools_drive_the_same_queue(tmp_path, monkeypatch):
     task = mcp_server.ncte_next_task(str(tmp_path))
     assert task["task_id"] == tid and task["effort"] == "high"
     assert mcp_server.ncte_submit(str(tmp_path), tid, "not json")["accepted"] is False
-    assert mcp_server.ncte_next_task(str(tmp_path))["task_id"] is None
+    assert mcp_server.ncte_next_task(str(tmp_path), wait_seconds=0)["task_id"] is None
+
+
+def test_agent_read_only_stops_before_translating(tmp_path: Path, fixtures):
+    ws = tmp_path / "ws"
+    queue = TaskQueue(ws)
+    done = threading.Event()
+    seen: list[tuple[str, str | None]] = []
+    agent = threading.Thread(target=answer_with_fake, args=(queue, done, seen), daemon=True)
+    agent.start()
+    try:
+        summary = runner.serve(ws, fixtures["basic"], read_only=True)
+    finally:
+        done.set()
+    assert summary["status"] == "completed", summary
+    stages = {s for s, _ in seen}
+    assert "scene_analyze" in stages and "translate" not in stages
+    st = runner.status(ws)
+    assert st["run_status"] == "completed" and st.get("translated", 0) == 0
 
 
 def test_the_engine_runs_in_its_own_process_between_the_agents_calls(tmp_path, fixtures):

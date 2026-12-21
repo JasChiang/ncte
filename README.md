@@ -20,11 +20,10 @@ NCTE 把日文 EPUB 小說翻成臺灣繁體中文，主要是輕小說。
 
 「方案」指你自己的訂閱。「額度」指訂閱在一段時間內能用的量，用完要等重置。
 
-> **不再提供 Google Antigravity（`agy`）**
-> - 原因：Google 的 [Antigravity 常見問題](https://antigravity.google/docs/faq/)說明，無頭模式 `agy -p` 只能用在你自己的腳本與 CI。把 agy 包在第三方程式或應用程式裡，消費者方案不支援，可能導致帳號停權。第三方工具應改用 Google AI Studio 或 Gemini Enterprise 的 API 金鑰。
-> - 2026-10-16 [開發者論壇](https://discuss.ai.google.dev/t/clarification-on-consumer-plan-policy-for-invoking-official-agy-via-local-subprocess/189905)上的回覆也說，以這份常見問題為準。回覆者未標示身分。
-> - NCTE 就是這樣的應用程式。所以 NCTE 拿掉了 agy，改成直接連 Gemini API。
-> - 如果設定還選著 agy，NCTE 會在送出任何請求之前停下來，並說明原因。請改選 Gemini API 或其他連線方式。
+> **Google Antigravity（`agy`）的合規用法：請走 MCP + Skill，不當後端代理**
+> - Google 最新的 [Antigravity 條款](https://antigravity.google/terms) 與 [常見問題](https://antigravity.google/docs/faq/) 允許在個人電腦上執行未修改的 `agy -p` 與 MCP／Skill，但明確禁止把 Antigravity harness 改造成外部迴圈或推論後端的「raw model proxy」。
+> - 因此 NCTE 維持停用直接把 `agy` 當成模型後端的 `NCTE_LLM_PROVIDER=agy`；若要用 Antigravity 翻譯，請改走官方支援的 MCP 模式：`agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp`（搭配本 repo 內建的 `.agents/skills/ncte-translate`），讓 `agy` 本體自主呼叫 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 完成翻譯。
+> - 若要讓 NCTE 直接發 API 呼叫 Gemini，請選 **Gemini API（Google AI Studio 金鑰）**。
 
 ## 它怎麼翻：先像譯者一樣讀完，再動筆
 一般的機器翻譯一次只看一小段。所以它常常搞錯三件事：這句是誰說的、這個角色是男是女、敘述是不是主角自己在講。日文又常省略主詞，前後文一斷就容易翻錯。
@@ -303,12 +302,28 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 - 同一時段你在別處用同一個方案，也會算進去。
 - 如果中途額度重置，會從 0 重新累加。
 
-### 讓 agent 自己回答（進階）
-一般翻書用上面的 Claude 方案即可。agent 逐題回答會多花很多額度。
+### 讓 agent 自己回答（Antigravity `agy`／Claude Code／Codex + MCP）
+- **Antigravity（`agy`，合規無灰線）**：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
+  ```bash
+  agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
+  ```
+  本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以直接開互動式 `agy` 或執行 `agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`，由 `agy` 透過 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 自主完成整套讀書、定名、翻譯與校稿。
+- **Claude Code／Codex**：
+  - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
+  - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
 
-- 用指令：先執行 `ncte agent start 書.epub -w 工作區`。之後由對話中的 agent 逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。每題有說明檔與輸出格式。
-- 用 MCP：安裝選用套件 `pip install -e '.[agent]'`，再執行 `claude mcp add ncte -- ncte mcp`。MCP 工具做同樣的事。
-- Claude Code 的 skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)。把它複製或連結到 `~/.claude/skills/`。
+### 官方中文版出到一半的系列（只讀模式＋對齊抽譯名）
+如果前幾集已有官方中文版，只想從最新未代理的集數開翻：
+1. 匯入已出版集數的日文 EPUB，用 `--read-only` 建立系列記憶（讀、覆核、關係、印象、體例、術語、定名做完就停，不花費翻譯）：
+   ```bash
+   ncte translate vol1_ja.epub --mode context --read-only
+   ```
+2. 匯入並逐段對齊官方中文版（同時抽取各角色官方代表台詞作為後續集數的口吻範例），再用模型從對齊段落抽出官方譯名、稱呼與自稱（程式逐字驗證兩邊皆出現後標為 `official`，優先序為人工 > 官方 > 模型）：
+   ```bash
+   ncte official import vol1_ja.epub vol1_zh.epub --extract
+   ncte official status vol1_ja.epub
+   ```
+3. 接著把未出版的新一集匯入同一個系列正常翻譯，即可自動沿用官方譯名、稱呼與角色口吻範例。
 
 > 開發狀態與測試紀錄：[`docs/changelog.md`](docs/changelog.md)　決策：[`docs/decisions.md`](docs/decisions.md)　架構：[`docs/architecture.md`](docs/architecture.md)
 
@@ -702,7 +717,7 @@ context 模式的順序：
 |---|---|
 | Claude Code | 可以整個換掉它的系統提示，不帶任何工具，最接近直接呼叫模型。每個請求多約一千 token |
 | Codex | 可以換掉內建指示、關掉大部分功能。但每個請求仍帶約八千 token 的固定說明，比較吃額度 |
-| Antigravity（`agy`） | 已停用。Google 的 [Antigravity 常見問題](https://antigravity.google/docs/faq/)（2026-10-16 論壇回覆也以此為準）說明：把 agy 包在第三方應用程式裡，消費者方案不支援，可能導致停權。所以 NCTE 不再提供。要用 Gemini，請改用 Gemini API 金鑰 |
+| Antigravity（`agy`） | 直接當後端代理的 `agy` provider 維持停用（Google [條款](https://antigravity.google/terms) 禁止把 Antigravity harness 改造成外部迴圈或推論後端的 raw model proxy）。若要使用 Antigravity，改走條款明文允許的 **MCP + Skill** 模式（`agy mcp add ncte -- ncte mcp`），讓 `agy` 本體自主呼叫工具完成翻譯；要直接走 API 請用 Gemini API 金鑰 |
 
 ### 內容審查
 雲端模型可能誤擋正常段落，例如未成年角色加上可疑大人的情境。NCTE 這樣處理：

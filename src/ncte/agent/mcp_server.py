@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,22 +29,30 @@ server = MCPServer(
 
 
 @server.tool()
-def ncte_start(epub_path: str, workspace: str, limit_units: int | None = None) -> dict[str, Any]:
-    """Import the EPUB into the workspace and start the engine in the background."""
-    pid = runner.start_detached(workspace, Path(epub_path).expanduser().resolve(), limit=limit_units)
-    return {"started": True, "pid": pid}
+def ncte_start(epub_path: str, workspace: str, limit_units: int | None = None,
+               read_only: bool = False) -> dict[str, Any]:
+    """Import the EPUB into the workspace and start the engine in the background. Set read_only=True to build
+    series memory (read, verify, relations, impressions, house style, terms, naming) without translating."""
+    pid = runner.start_detached(workspace, Path(epub_path).expanduser().resolve(), limit=limit_units,
+                                read_only=read_only)
+    return {"started": True, "pid": pid, "read_only": read_only}
 
 
 @server.tool()
-def ncte_next_task(workspace: str) -> dict[str, Any]:
-    """Take the next task: stage, instructions (system prompt), input (JSON) and output schema. When there is none
-    yet, says whether the engine is still working or finished."""
-    t = TaskQueue(workspace).claim_next()
-    if t is not None:
-        return t.for_agent()
-    st = runner.status(workspace)
-    return {"task_id": None, "status": st.get("status"), "run_status": st.get("run_status"),
-            "engine_alive": st.get("engine_alive", False)}
+def ncte_next_task(workspace: str, wait_seconds: float = 5.0) -> dict[str, Any]:
+    """Take the next task: stage, instructions (system prompt), input (JSON) and output schema. Waits up to
+    wait_seconds for the engine to enqueue the next task before returning run status."""
+    q = TaskQueue(workspace)
+    deadline = time.monotonic() + max(0.0, min(wait_seconds, 30.0))
+    while True:
+        t = q.claim_next()
+        if t is not None:
+            return t.for_agent()
+        st = runner.status(workspace)
+        if not st.get("engine_alive", False) or time.monotonic() >= deadline:
+            return {"task_id": None, "status": st.get("status"), "run_status": st.get("run_status"),
+                    "engine_alive": st.get("engine_alive", False)}
+        time.sleep(0.2)
 
 
 @server.tool()
@@ -78,6 +87,42 @@ def ncte_resume(workspace: str) -> dict[str, Any]:
     if not rid:
         return {"resumed": None, "error": "no run in this workspace"}
     return {"resumed": rid, "pid": runner.start_detached(workspace, run_id=rid)}
+
+
+@server.tool()
+def ncte_official_import(workspace: str, zh_epub_path: str) -> dict[str, Any]:
+    """Align an official Traditional Chinese EPUB to the workspace's current book and capture voice examples."""
+    from ..analysis.official import align_official_epub
+    from ..workspace import Workspace
+
+    st = TaskQueue(workspace).state()
+    bid = st.get("book_id")
+    if not bid:
+        return {"error": "no book in this workspace yet; call ncte_start first"}
+    ws = Workspace(runner.engine_config(workspace))
+    try:
+        conn, book = ws.open_book(bid)
+        return align_official_epub(conn, book.id, Path(zh_epub_path).expanduser().resolve())
+    finally:
+        ws.close()
+
+
+@server.tool()
+def ncte_official_status(workspace: str) -> dict[str, Any]:
+    """Return official edition alignment, glossary, address and voice example counts for the workspace's book."""
+    from ..analysis.official import official_status
+    from ..workspace import Workspace
+
+    st = TaskQueue(workspace).state()
+    bid = st.get("book_id")
+    if not bid:
+        return {"aligned": False, "error": "no book in this workspace yet"}
+    ws = Workspace(runner.engine_config(workspace))
+    try:
+        conn, book = ws.open_book(bid)
+        return official_status(conn, book.id)
+    finally:
+        ws.close()
 
 
 def main() -> None:

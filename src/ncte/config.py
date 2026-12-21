@@ -231,11 +231,13 @@ PROVIDERS = ("openrouter", "fal", "claude", "codex", "gemini", "local")  # what 
 # supported under consumer plans and can lead to suspension. NCTE is such an application. The adapter stays (its tests
 # build it directly); choosing it anywhere (NCTE_LLM_PROVIDER, an ``agy/…`` step model, cross-proofreading) stops before
 # any request with this message.
-AGY_DISABLED = ("The Antigravity CLI (agy) source is disabled: Google's Antigravity FAQ says headless `agy -p` is only "
-                "for your own scripts and CI, and wrapping it in third-party applications is not supported under consumer "
-                "plans and can lead to account suspension (https://antigravity.google/docs/faq/, confirmed 2026-10-16). "
-                "Use the Gemini API source instead (NCTE_LLM_PROVIDER=gemini with a Google AI Studio key in "
-                "GEMINI_API_KEY), or another source.")
+AGY_DISABLED = ("The direct Antigravity CLI (agy) raw-model provider is disabled: Google's Antigravity Terms of Service "
+                "and Antigravity FAQ (https://antigravity.google/terms, https://antigravity.google/docs/faq/) permit "
+                "running the unmodified CLI (`agy -p`) and MCP/skills, but prohibit repurposing the Antigravity harness "
+                "as a raw model proxy for an external loop or inference backend. To translate with Antigravity compliantly, "
+                "register NCTE as an MCP server (`agy mcp add ncte -- ncte mcp`) and let `agy` drive "
+                "`ncte_start`/`ncte_next_task` with the `ncte-translate` skill; or use the Gemini API source "
+                "(NCTE_LLM_PROVIDER=gemini with GEMINI_API_KEY).")
 
 
 def agy_selected(cfg: Config) -> bool:

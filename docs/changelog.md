@@ -1439,3 +1439,23 @@ open workspace/eval/<timestamp>/report.html
   - 振假名移入參考上下文後，原本被切字造成的明顯錯譯恢復正常；調整後仍有部分視角與性別問題，尚不足以取代完整讀書／校稿流程。
   - 兩本對照評測：`eiyu`（舊振假名寫法，100 段）完成 `direct` / `context` / `history_glossary` 三組；`eiyu-native`（振假名移參考，100 段）完成 `direct` 100/100（`context` 與 `history_glossary` 未跑完即中斷）；`adachi`（50 段）完成 `direct` 50/50、`context` 10/50（中斷）。目前測試用 EPUB 未掛載於本機，後續接回硬碟即可用 `scripts/bench_plamo.py` 續跑。
 - 測試：`tests/unit/test_plamo.py`、`tests/integration/test_plamo.py`（11 個，全部離線通過）；ruff、mypy 通過。
+
+## ADR-115 譯名檢查與快取排除長片假名詞內部誤報（2026-12-21）
+- `qa/rules.py` 新增 `term_in_text(term, text)`，並在 `in_source`／`rendered` 及 `translation/cache.py` 的 `relevant_glossary` 套用：詞首或詞尾為片假名時，前後緊接片假名字母（或前接長音、後接長音＋片假名）視為更長詞彙內部、不算命中；間隔號 `・` 與句尾呼喊長音 `ー` 仍照常命中。
+- 測試：`tests/unit/test_qa_rules.py` 新增 `test_glossary_katakana_word_boundaries`（`スタークリスタル` ≠ `クリス`、`アリーナス` ≠ `アリ`、`マリーン` ≠ `マリー`、`クリス・ヴァイス` / `クリスー！` 命中）。
+
+## ADR-116 官方中文版出到一半的系列：只讀模式、對齊抽譯名與口吻範例（2026-12-21）
+- 只讀模式：`RunOptions.read_only`、`ncte translate --mode context --read-only`、`ncte agent start --read-only`、MCP `ncte_start(..., read_only=True)`。在 `context.read_first` 下完整執行讀、覆核、性別補問、關係、印象、體例、術語、定名後即停止，跳過翻譯與校稿。
+- Migration 40（`memory/db.py`）：新增 `official_editions`、`official_alignments`、`official_voice_examples`；卡片合併／遺忘（`repository.py`）與搬移系列（`workspace.py`）同步維護。
+- `analysis/official.py`：`align_official_epub`（帶狀 DP 逐段對齊日中）、`refresh_official_voice_examples`（抽取各角色代表台詞）、`extract_official_naming`（`prompts/official_extract/v1.md` + `OfficialExtractOutput` + 程式逐字驗證兩邊皆出現後寫入 `origin='official'` / `zh_origin='official'`，優先序 `user > official > model`）。
+- 口吻範例：`memory/visibility.py` `visible_official_examples` 與 `memory/retrieval.py` 在後續集數依系列位置防劇透地附 `characters[].official_examples`（`prompts/translate/v1.md` 條件區塊）。
+- CLI 與 MCP：`ncte official import / extract / status`；MCP 新增 `ncte_official_import`、`ncte_official_status`。
+- 測試：`tests/integration/test_official_edition.py`（只讀模式、帶插段對齊、兩邊逐字驗證與幻覺拒絕、官方＞模型、人工＞官方、第二集防劇透注入 `official_examples`、`move_book` 搬移）、`tests/integration/test_agent.py` 新增 `test_agent_read_only_stops_before_translating`。
+
+## ADR-117 Antigravity（`agy`）改採條款允許的 MCP + Skill 原生 Agent 整合（2026-12-21）
+- 依 Google Antigravity 最新官方 Terms of Service（`antigravity.google/terms`）與 FAQ（`antigravity.google/docs/faq/`）：維持停用直接將 `agy` 當成外部迴圈 raw model proxy 的 `NCTE_LLM_PROVIDER=agy`，更新 `config.AGY_DISABLED`、`gui/manage.AGY_DISABLED_ZH` 與 `README.md`，改引導走官方允許的 MCP + Skill 模式或 Gemini API。
+- MCP 與 Skill：`ncte_next_task` 加入最長 5 秒輪詢等待（`wait_seconds=5.0`），新增 `.agents/skills/ncte-translate/SKILL.md`（供 `agy` 自動發現）並更新 `skills/ncte-translate/SKILL.md`。
+- 本機實測（`agy 1.6.1`、`gemini-4-hydrogen-medium`、`agy mcp add ncte /Users/jaschiang/GitHub/ncte/.venv/bin/ncte mcp`、`tests/fixtures/basic.epub` `--limit-units 4`，工作區 `workspace/exp/agy-mcp-smoke`）：
+  - 單次未修改的 `agy -p` 透過 MCP 工具自主跑完 16 題（`t00001`–`t00016`，涵蓋切場景、讀場景、記憶更新、覆核、性別、關係、印象、體例、術語、定名、翻譯、同形詞、校稿、讀者檢查）並匯出 `basic-zh.epub`。
+  - 耗時 136 秒（2 分 18 秒）；用量 `input 147,251`、`output 11,258`（thinking `5,301`）、`cache_read 2,257,830`；Antigravity Gemini 額度（含同時段本對話）：週剩餘 87.99%→86.51%（-1.48%）、5 小時剩餘 94.59%→92.73%（-1.86%）。
+  - 驗證：`ncte validate --original tests/fixtures/basic.epub` OK、EPUBCheck 5.4.0 通過（0 error / 0 warning）。

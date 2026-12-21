@@ -35,8 +35,8 @@ def engine_config(workspace: str | Path) -> Any:
 
 
 def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: str | None = None,
-          limit: int | None = None, run_id: str | None = None, stop: threading.Event | None = None,
-          log: Any = None) -> dict[str, Any]:
+          limit: int | None = None, run_id: str | None = None, read_only: bool = False,
+          stop: threading.Event | None = None, log: Any = None) -> dict[str, Any]:
     """Blocking: run (or resume) a translation with the agent as the model. Returns the run's summary."""
     from ..library import resolve_book
     from ..translation.context_pipeline import ContextOrchestrator
@@ -61,7 +61,7 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
             else:
                 conn, book, _ = ws.import_book(str(epub))
             opts = RunOptions(mode="context", model=cfg.openrouter.model,
-                              budget_usd=cfg.openrouter.per_book_budget_usd, limit=limit)
+                              budget_usd=cfg.openrouter.per_book_budget_usd, limit=limit, read_only=read_only)
             run_id = create_run(conn, cfg, book, opts)
         queue.set_state(run_id=run_id, book_id=book.id, title=book.title, status="running", pid=os.getpid(),
                         workspace=str(Path(workspace).expanduser().resolve()), limit=limit, error=None)
@@ -79,7 +79,7 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
 
 
 def start_detached(workspace: str | Path, epub: str | Path | None = None, *, book_ref: str | None = None,
-                   limit: int | None = None, run_id: str | None = None) -> int:
+                   limit: int | None = None, run_id: str | None = None, read_only: bool = False) -> int:
     """Start ``serve`` in its own process (it keeps running between the agent's tool calls). Returns its pid."""
     if epub is not None and not Path(epub).expanduser().is_file():
         raise FileNotFoundError(f"no such EPUB: {epub}")
@@ -95,6 +95,8 @@ def start_detached(workspace: str | Path, epub: str | Path | None = None, *, boo
         args += ["--limit-units", str(limit)]
     if run_id:
         args += ["--run-id", run_id]
+    if read_only:
+        args += ["--read-only"]
     out = open(root / "engine.log", "a", encoding="utf-8")  # noqa: SIM115 — the child keeps it
     proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             start_new_session=True, cwd=str(root))
