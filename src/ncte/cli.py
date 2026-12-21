@@ -87,6 +87,8 @@ def make_client(cfg: Config, *, fake: bool = False, need_key: bool = True,
         return FakeLLM(models=models)
     if cfg.openrouter.provider == "agent":
         raise NCTEError("this run is answered by an agent through tasks: continue it with `ncte agent resume -w …`")
+    if cfg.openrouter.provider == "agy_agent":
+        raise NCTEError("Antigravity Translation Agent runs via MCP sessions: use `ncte agent agy BOOK -w …` or `ncte gui`")
     from .config import AGY_DISABLED, agy_selected
 
     if agy_selected(cfg):  # ADR-105: the agy source is never built; a new run and a resumed one stop here alike

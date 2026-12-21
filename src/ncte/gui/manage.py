@@ -92,6 +92,12 @@ def key_status(env_path: Path, provider: str = "openrouter") -> dict[str, Any]:
     if provider == "agy":  # disabled (ADR-105): the page says why and asks for another connection
         return {"provider": provider, "set": False, "hint": None, "file": str(env_path.resolve()),
                 "disabled": AGY_DISABLED_ZH}
+    if provider == "agy_agent":  # ADR-118: unmodified `agy -p` Translation Agent via MCP + skill
+        from ..agent.agy_driver import agy_agent_status
+
+        st = agy_agent_status()
+        return {"provider": provider, "set": st["ready"], "hint": None, "file": str(env_path.resolve()),
+                "agy": st["agy"], "mcp": st["mcp"]}
     if provider == "local":  # no key: is a model server answering, and which model has it loaded?
         return {"provider": provider, **local_status(), "hint": None, "file": str(env_path.resolve())}
     key = get_api_key(provider)
@@ -147,6 +153,7 @@ def set_provider(env_path: Path, cfg: Any, provider: str) -> dict[str, Any]:
     from ..config import (
         DEFAULT_MODEL,
         PROVIDERS,
+        use_agy_agent_models,
         use_claude_models,
         use_codex_models,
         use_gemini_models,
@@ -166,11 +173,48 @@ def set_provider(env_path: Path, cfg: Any, provider: str) -> dict[str, Any]:
         use_codex_models(cfg)
     elif provider == "gemini":
         use_gemini_models(cfg)
-    elif was in ("claude", "local", "codex", "agy", "gemini"):  # back to OpenRouter: its default, not another's id
+    elif provider == "agy_agent":
+        use_agy_agent_models(cfg)
+    elif was in ("claude", "local", "codex", "agy", "agy_agent", "gemini"):  # back to OpenRouter: its default, not another's id
         cfg.openrouter.model = DEFAULT_MODEL
         cfg.openrouter.stage_models = {}
         cfg.openrouter.temperature = type(cfg.openrouter)().temperature
     return key_status(env_path, provider)
+
+
+def set_agy_model(env_path: Path, cfg: Any, model: str) -> dict[str, Any]:
+    """Select the model slug used by the Antigravity Translation Agent (ADR-118)."""
+    from ..config import AGY_AGENT_MODELS, use_agy_agent_models
+
+    model = model.strip()
+    if not model or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,80}", model):
+        raise NCTEError("模型名稱格式不正確")
+    _save_env(env_path, "NCTE_AGY_AGENT_MODEL", model)
+    cfg.openrouter.agy_agent_model = model
+    if cfg.openrouter.provider == "agy_agent":
+        use_agy_agent_models(cfg)
+    return {
+        "agy_model": cfg.openrouter.agy_agent_model,
+        "agy_models": [{"id": m, "label": lbl} for m, lbl in AGY_AGENT_MODELS],
+    }
+
+
+def import_official_upload(conn: Any, ws: Any, book: Any, filename: str, data: bytes) -> dict[str, Any]:
+    """Safely parse and align an uploaded official Chinese EPUB against ``book`` (ADR-116/118)."""
+    from ..analysis.official import align_official_epub, official_status
+
+    name = SAFE_NAME.sub("_", Path(filename or "official.epub").name).strip() or "official.epub"
+    if not name.lower().endswith(".epub"):
+        raise NCTEError("只能上傳 .epub 檔")
+    if not data:
+        raise NCTEError("檔案是空的")
+    path = _uploads(ws) / f"official_{name}"
+    path.write_bytes(data)
+    try:
+        res = align_official_epub(conn, book.id, path)
+    finally:
+        path.unlink(missing_ok=True)
+    return {**res, "status": official_status(conn, book.id)}
 
 
 # another company's model a proofreading pass can use (ADR-082), by the command line tool found on this computer or

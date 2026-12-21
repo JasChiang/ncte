@@ -756,7 +756,7 @@ class Orchestrator:
             if fixing and not self._stop_reason:
                 self.check_waiting_fixes()
             status = self._stop_reason or "completed"
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, InterruptedError):
             status = "interrupted"
             self.mark_inflight_unknown()
             self.log("\n⏸ interrupted — progress saved. Continue with: ncte resume --run-id " + self.run_id)

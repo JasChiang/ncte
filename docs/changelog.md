@@ -1459,3 +1459,11 @@ open workspace/eval/<timestamp>/report.html
   - 單次未修改的 `agy -p` 透過 MCP 工具自主跑完 16 題（`t00001`–`t00016`，涵蓋切場景、讀場景、記憶更新、覆核、性別、關係、印象、體例、術語、定名、翻譯、同形詞、校稿、讀者檢查）並匯出 `basic-zh.epub`。
   - 耗時 136 秒（2 分 18 秒）；用量 `input 147,251`、`output 11,258`（thinking `5,301`）、`cache_read 2,257,830`；Antigravity Gemini 額度（含同時段本對話）：週剩餘 87.99%→86.51%（-1.48%）、5 小時剩餘 94.59%→92.73%（-1.86%）。
   - 驗證：`ncte validate --original tests/fixtures/basic.epub` OK、EPUBCheck 5.4.0 通過（0 error / 0 warning）。
+
+## ADR-118 GUI 與 CLI 支援 Antigravity Translation Agent（`agy_agent`）、只讀模式與官方中文版對齊（2026-12-21）
+- 設定與驅動：`config.py` 新增 `provider="agy_agent"`、`agy_agent_model`（預設 `gemini-4-hydrogen-medium`）與 `NCTE_AGY_AGENT_MODEL`（舊 `agy` raw proxy 維持停用）；新增 `src/ncte/agent/agy_driver.py` 按階段（`read`/`post_read`/`translate`/`check`）啟動未修改的官方 `agy -p` Translation Agent session（預設每輪上限 12 題，連續 2 輪無進展或出錯即停，支援暫停）；`cli_agent.py` 新增 `ncte agent agy`。
+- 暫停修正：`translation/orchestrator.py` 的 `_run_locked` 一併捕捉 `InterruptedError`，讓 `agy_agent` 暫停時乾淨記為 `interrupted` 可續跑。
+- GUI 後端與前端（`gui/manage.py`、`gui/runner.py`、`gui/server.py`、`gui/static/app.js`）：
+  - 設定頁新增 `Antigravity Translation Agent（agy + MCP）` 連線方式、MCP 註冊狀態檢查與模型選單（`POST /api/settings/agy-model`）。
+  - 總覽頁新增「只讀建立系列記憶（不翻譯）」按鈕、只讀完成後的「開始翻譯這本」入口，以及「官方中文版對齊（半代理系列）」折疊卡片（上傳對齊 `POST /api/book/<id>/official/import`、狀態查詢 `GET /api/book/<id>/official`、抽取官方譯名 `POST /api/book/<id>/official/extract`）。
+- 測試：`tests/integration/test_gui_agy_official.py`（5 個測試案例，全部離線通過；涵蓋設定切換、舊 `agy` 拒絕、按階段驅動只讀與完整翻譯、暫停中斷、官方版上傳對齊與抽取）。

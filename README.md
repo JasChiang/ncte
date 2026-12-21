@@ -307,7 +307,9 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
   ```bash
   agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
   ```
-  本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以直接開互動式 `agy` 或執行 `agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`，由 `agy` 透過 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 自主完成整套讀書、定名、翻譯與校稿。
+  本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以：
+  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。
+  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only]`，或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
 - **Claude Code／Codex**：
   - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
   - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
@@ -324,6 +326,7 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
    ncte official status vol1_ja.epub
    ```
 3. 接著把未出版的新一集匯入同一個系列正常翻譯，即可自動沿用官方譯名、稱呼與角色口吻範例。
+4. 以上「只讀建立系列記憶」與「上傳並對齊官方繁中 EPUB／抽取官方譯名與稱呼」也都能在 `ncte gui` 的書籍總覽頁直接操作。
 
 > 開發狀態與測試紀錄：[`docs/changelog.md`](docs/changelog.md)　決策：[`docs/decisions.md`](docs/decisions.md)　架構：[`docs/architecture.md`](docs/architecture.md)
 

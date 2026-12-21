@@ -38,10 +38,12 @@ class OpenRouterConfig(_Strict):
     # "agent" (a run answered task by task) is set by `ncte agent` itself, never chosen by NCTE_LLM_PROVIDER
     # "local": a model served on this computer (LM Studio, llama-server, mlx_lm.server), nothing leaves the machine
     # "codex": the user's ChatGPT plan through the Codex CLI (`codex exec`), no key, nothing billed (ADR-071)
-    # "agy": the Antigravity CLI (`agy -p`, ADR-082) — disabled (ADR-105): Google's policy does not support wrapping
-    # agy in an application; a run set to it stops before any request (kept so earlier runs' records still load)
+    # "agy": the Antigravity CLI raw-model proxy (`agy -p`, ADR-082) — disabled (ADR-105/117): Google's policy
+    # prohibits repurposing the Antigravity harness as an external loop's raw model proxy.
+    # "agy_agent": Antigravity Translation Agent (ADR-118): runs unmodified `agy -p` with its full native agent
+    # environment, skills and `ncte` MCP tools in phase-scoped sessions (no tool stripping, no raw model proxy).
     # "gemini": the Gemini API (Google AI Studio key, GEMINI_API_KEY), billed by Google per use (ADR-105)
-    provider: Literal["openrouter", "fal", "claude", "agent", "local", "codex", "agy", "gemini"] = "claude"
+    provider: Literal["openrouter", "fal", "claude", "agent", "local", "codex", "agy", "agy_agent", "gemini"] = "claude"
     base_url: str = "https://openrouter.ai/api/v1"
     model: str = DEFAULT_MODEL
     review_model: str | None = None
@@ -77,6 +79,8 @@ class OpenRouterConfig(_Strict):
     agy_plain_agent: bool = True
     # the steps that use it: translation only (2026-10-22 step tests: reading lost facts and address terms with it)
     agy_plain_agent_stages: list[str] = Field(default_factory=lambda: ["translate"])
+    # Antigravity Translation Agent (ADR-118): model slug passed to unmodified `agy -p` (MCP + skill mode)
+    agy_agent_model: str = "gemini-4-hydrogen-medium"
 
 
 class TranslationConfig(_Strict):
@@ -224,7 +228,7 @@ class Config(_Strict):
         return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-PROVIDERS = ("openrouter", "fal", "claude", "codex", "gemini", "local")  # what NCTE_LLM_PROVIDER and the settings page choose
+PROVIDERS = ("openrouter", "fal", "claude", "codex", "gemini", "local", "agy_agent")  # what NCTE_LLM_PROVIDER and the settings page choose
 
 # ADR-105: the Antigravity CLI is not offered. Google's Antigravity FAQ (a developer-forum reply of
 # 2026-10-16, author's role not shown, says the FAQ is the current policy): headless `agy -p` is only for your own scripts and CI; wrapping it in third-party applications is not
@@ -278,9 +282,12 @@ def load_config(path: str | Path | None = None, *, workspace: str | None = None)
     provider = os.environ.get("NCTE_LLM_PROVIDER") or _read_dotenv(Path(".env")).get("NCTE_LLM_PROVIDER")
     if provider:
         if provider not in (*PROVIDERS, "agy"):  # agy is kept so the settings page can say why it stops (ADR-105)
-            raise ConfigError("NCTE_LLM_PROVIDER must be openrouter, fal, claude, codex, gemini or local "
+            raise ConfigError("NCTE_LLM_PROVIDER must be openrouter, fal, claude, codex, gemini, local or agy_agent "
                               "(agent is set by `ncte agent` itself for the runs it starts)")
         cfg.openrouter.provider = provider  # type: ignore[assignment]
+    agy_agent_model = os.environ.get("NCTE_AGY_AGENT_MODEL") or _read_dotenv(Path(".env")).get("NCTE_AGY_AGENT_MODEL")
+    if agy_agent_model and agy_agent_model.strip():
+        cfg.openrouter.agy_agent_model = agy_agent_model.strip()
     cross = os.environ.get("NCTE_CROSS_PROOFREAD")
     if cross is None:
         cross = _read_dotenv(Path(".env")).get("NCTE_CROSS_PROOFREAD")
@@ -294,6 +301,8 @@ def load_config(path: str | Path | None = None, *, workspace: str | None = None)
         use_codex_models(cfg)
     elif cfg.openrouter.provider == "gemini":
         use_gemini_models(cfg)
+    elif cfg.openrouter.provider == "agy_agent":
+        use_agy_agent_models(cfg)
     return cfg
 
 
@@ -359,6 +368,26 @@ AGY_MODEL = "agy/gemini-flash"  # the newest Gemini Flash agy lists (a family na
 # requests at a time on agy unless set: 5 kept every request as fast as 2 did and proofreading took half the time, with
 # no rate limit (2026-10-22, 14 requests at each); what runs out sooner is the 5-hour quota, which the client waits for
 AGY_CONCURRENCY = 5
+AGY_AGENT_MODEL = "gemini-4-hydrogen-medium"
+AGY_AGENT_MODELS = (
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium) — 預設、全方案可用、速度快且省額度"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High) — 全方案可用、較深推理"),
+    ("gemini-helium-medium", "Gemini Helium (Medium) — 全方案可用、均衡"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium) — Pro/Ultra"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium) — Pro/Ultra 旗艦推理"),
+)
+
+
+def use_agy_agent_models(cfg: Config) -> None:
+    """Models for the Antigravity Translation Agent provider (ADR-118): drives unmodified ``agy -p`` with MCP + skill
+    in phase-scoped sessions (never uses raw ``agy/…`` direct proxy routing)."""
+    o = cfg.openrouter
+    o.model = f"agent/{o.agy_agent_model or AGY_AGENT_MODEL}"
+    o.stage_models = {}
+    o.review_model = None
+    o.fallback_models = []
+    o.temperature = None
+    o.reasoning_effort = o.reasoning_effort or "medium"
 
 
 def use_agy_models(cfg: Config) -> None:

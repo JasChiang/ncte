@@ -1,0 +1,179 @@
+"""Antigravity Translation Agent driver (ADR-118).
+
+Runs the unmodified official ``agy -p`` agent (preserving its full native agent environment, skills and ``ncte``
+MCP tools — never stripping tools or acting as a raw model proxy) in phase-scoped sessions so reading, post-read
+organisation, translation and checking each run in a clean, bounded context while NCTE's engine owns book memory,
+spoiler visibility, schema validation and programmatic QA.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from ..errors import NCTEError
+from .tasks import TaskQueue
+
+MAX_TASKS_PER_SESSION = 12
+SESSION_TIMEOUT_SECONDS = 900  # 15 minutes per phase-scoped Translation Agent session
+MAX_EMPTY_SESSIONS = 2
+
+_PHASE_OF: dict[str, str] = {
+    "scene_windows": "read",
+    "scene_analyze": "read",
+    "memory_update": "read",
+    "scene_read": "read",
+    "speaker_lookback": "read",
+    "verify": "post_read",
+    "gender_gaps": "post_read",
+    "relations": "post_read",
+    "impressions": "post_read",
+    "house_style": "post_read",
+    "terms": "post_read",
+    "naming": "post_read",
+    "translate": "translate",
+    "review": "check",
+    "confirm": "check",
+    "false_friends": "check",
+    "proofread": "check",
+    "reader": "check",
+    "fix_check": "check",
+}
+
+_PHASE_LABEL: dict[str, str] = {
+    "read": "讀場景與建立記憶",
+    "post_read": "讀後整理（覆核／關係／印象／體例／術語／定名）",
+    "translate": "翻譯正文",
+    "check": "校稿與檢查",
+}
+
+
+def phase_of(stage: str) -> str:
+    return _PHASE_OF.get(stage.split(":", 1)[0], "other")
+
+
+def agy_binary() -> str | None:
+    return shutil.which(os.environ.get("NCTE_AGY_BIN") or "agy")
+
+
+def mcp_registered(binary: str | None = None) -> bool | None:
+    """Whether ``ncte`` appears in ``agy mcp list``; None if the check could not be run."""
+    exe = binary or agy_binary()
+    if not exe:
+        return False
+    try:
+        proc = subprocess.run([exe, "mcp", "list"], capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            return None
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if parts and parts[0] == "ncte" and "disabled" not in parts[1:3]:
+                return True
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def agy_agent_status() -> dict[str, Any]:
+    exe = agy_binary()
+    mcp_ok = mcp_registered(exe) if exe else False
+    return {"agy": exe, "mcp": mcp_ok, "ready": bool(exe) and (mcp_ok is not False)}
+
+
+def session_prompt(workspace: Path, phase: str, *, max_tasks: int = MAX_TASKS_PER_SESSION) -> str:
+    """Concise prompt instructing unmodified ``agy`` to act as a phase-scoped Translation Agent via ``ncte`` MCP."""
+    ws = str(workspace.resolve())
+    label = _PHASE_LABEL.get(phase, phase)
+    return (
+        f"You are NCTE's Translation Agent working on phase `{phase}` ({label}) in workspace `{ws}`.\n"
+        "Follow the `ncte-translate` skill and use the `ncte` MCP tools (`ncte_next_task`, `ncte_submit`, `ncte_status`):\n"
+        f"1. Loop up to {max_tasks} tasks in this session:\n"
+        f"   - Call `ncte_next_task(workspace=\"{ws}\", wait_seconds=5.0)`.\n"
+        "   - If `task_id` is null and `engine_alive` is false, or `run_status` is no longer running, stop immediately.\n"
+        "   - Read `instructions`, `input`, and `output_schema` carefully. Answer ONLY from the provided input "
+        "(never leak spoilers or invent facts) with ONE valid JSON object matching `output_schema`.\n"
+        f"   - Call `ncte_submit(workspace=\"{ws}\", task_id=..., output=...)`; if `accepted` is false, fix every "
+        "listed problem and resubmit.\n"
+        "2. Stop cleanly once you finish this phase's tasks, reach the session cap, or the run completes. "
+        "Do not call `ncte_export` unless asked; summarize how many tasks you submitted."
+    )
+
+
+def run_agy_session(workspace: Path, *, model: str, phase: str, binary: str | None = None,
+                    max_tasks: int = MAX_TASKS_PER_SESSION, timeout: int = SESSION_TIMEOUT_SECONDS,
+                    stop: threading.Event | None = None, cwd: Path | None = None) -> dict[str, Any]:
+    """Launch ONE unmodified ``agy -p`` Translation Agent session and wait for it (respecting ``stop``)."""
+    exe = binary or agy_binary()
+    if not exe:
+        raise NCTEError("找不到 agy 指令；請先安裝並登入 Antigravity CLI。")
+    prompt = session_prompt(workspace, phase, max_tasks=max_tasks)
+    args = [exe, "--model", model, "--dangerously-skip-permissions",
+            "--print-timeout", f"{max(60, timeout)}s", "--output-format", "json", "-p", prompt]
+    work_dir = str((cwd or Path.cwd()).resolve())
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=work_dir)
+    started = time.monotonic()
+    while proc.poll() is None:
+        if stop is not None and stop.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return {"status": "INTERRUPTED", "error": "stopped by user"}
+        if time.monotonic() - started > timeout + 30:
+            proc.kill()
+            return {"status": "ERROR", "error": f"agy session timed out after {timeout}s"}
+        time.sleep(0.3)
+    out, err = proc.communicate()
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except ValueError:
+        data = {}
+    if proc.returncode != 0 and not data.get("error"):
+        data["error"] = (err or out or f"agy exited {proc.returncode}").strip()[:500]
+        data.setdefault("status", "ERROR")
+    return data
+
+
+def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Event,
+                stop: threading.Event, log: Callable[[str], None] = lambda _: None,
+                max_tasks_per_session: int = MAX_TASKS_PER_SESSION,
+                session_fn: Callable[..., dict[str, Any]] = run_agy_session,
+                cwd: Path | None = None) -> list[dict[str, Any]]:
+    """Run phase-scoped unmodified ``agy -p`` Translation Agent sessions until the engine finishes or ``stop`` is set."""
+    q = TaskQueue(workspace)
+    ws_path = Path(workspace).expanduser().resolve()
+    sessions: list[dict[str, Any]] = []
+    empty_runs = 0
+    while not engine_done.is_set() and not stop.is_set():
+        pending = q.open_tasks()
+        if not pending:
+            time.sleep(0.25)
+            continue
+        first = q.load(pending[0])
+        phase = phase_of(first.stage)
+        answered_before = len(list((q.root / "answers").glob("*.json")))
+        log(f"Antigravity Translation Agent（{model}）：啟動階段「{_PHASE_LABEL.get(phase, phase)}」工作對話…")
+        res = session_fn(ws_path, model=model, phase=phase, max_tasks=max_tasks_per_session, stop=stop, cwd=cwd)
+        sessions.append({"phase": phase, **res})
+        answered_after = len(list((q.root / "answers").glob("*.json")))
+        delta = answered_after - answered_before
+        log(f"Antigravity Translation Agent：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
+        if stop.is_set() or engine_done.is_set():
+            break
+        if delta == 0:
+            empty_runs += 1
+            if res.get("status") == "ERROR" or empty_runs >= MAX_EMPTY_SESSIONS:
+                err = res.get("error") or "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+                stop.set()
+                raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
+        else:
+            empty_runs = 0
+    return sessions

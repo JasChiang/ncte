@@ -60,7 +60,9 @@ async function libraryView() {
   const step = (n, done, title, body) => `<div class="step ${done ? "done" : ""}"><span class="num">${done ? "✓" : n}</span><div><strong>${title}</strong><div class="small muted">${body}</div></div></div>`;
   const guide = k.set && hasBook ? "" : `<div class="card steps"><strong>開始使用</strong>
       ${k.provider === "agy"
-        ? step(1, false, "換一種連線方式", `Antigravity（agy）已停用（Google 不支援把 agy 包在應用程式裡使用）。請到<a href="#/settings">設定</a>改用 Gemini API 或其他連線方式。`)
+        ? step(1, false, "換一種連線方式", `直接把 Antigravity（agy）當後端代理的連線方式已停用。請到<a href="#/settings">設定</a>改用 Antigravity Translation Agent（agy + MCP）或 Gemini API。`)
+        : k.provider === "agy_agent"
+        ? step(1, k.set, "找到 Antigravity（agy + MCP）", k.set ? "已就緒：以官方完整 Agent 環境透過 MCP 執行翻譯，NCTE 不另外收費。" : `請先確認已安裝並登入 <code>agy</code>，且已執行 <code>agy mcp add ncte &lt;ncte執行檔&gt; mcp</code>；或到<a href="#/settings">設定</a>查看詳情。`)
         : k.provider === "gemini"
         ? step(1, k.set, "設定 Gemini API 金鑰", k.set ? "已設定。" : `NCTE 直接連 Google 的 Gemini API，費用由 Google 依用量向你收。<a href="#/settings">去設定</a>（到 Google AI Studio 建立金鑰）。`)
         : k.provider === "codex"
@@ -117,7 +119,7 @@ async function upload(f) {
 // ------------------------------------------------------------ settings
 async function settingsView() {
   const k = await api("settings");
-  const fal = k.provider === "fal", claude = k.provider === "claude", local = k.provider === "local", codex = k.provider === "codex", agy = k.provider === "agy", gemini = k.provider === "gemini", plan = claude || local || codex || agy, label = fal ? "fal" : gemini ? "Gemini API" : "OpenRouter";
+  const fal = k.provider === "fal", claude = k.provider === "claude", local = k.provider === "local", codex = k.provider === "codex", agy = k.provider === "agy", agyAgent = k.provider === "agy_agent", gemini = k.provider === "gemini", plan = claude || local || codex || agy || agyAgent, label = fal ? "fal" : gemini ? "Gemini API" : "OpenRouter";
   const localCard = `<div class="card"><strong>本機模型</strong>
     <p>用這台電腦上跑的模型伺服器（LM Studio、llama-server、mlx_lm.server 的 OpenAI 相容 API）翻譯：原文不會離開這台電腦，不需要金鑰，不收費；但速度和品質看你的電腦與模型，目前仍是實驗功能。</p>
     <p>${k.set ? `${chip("c-ok", "伺服器有回應")} <span class="small muted">${esc(k.url)}</span>` : `${chip("c-warn", "連不到模型伺服器")} <span class="small muted">${esc(k.url)}${k.error ? "：" + esc(k.error) : ""}</span>`}</p>
@@ -130,12 +132,18 @@ async function settingsView() {
     <p>用這台電腦上已登入的 Codex CLI（<code>codex</code> 指令）翻譯，使用你的 ChatGPT 訂閱額度：不需要金鑰，NCTE 不另外收費。預設所有步驟都用 <code>codex/gpt-6.1-sol</code>。</p>
     <p>${k.set ? `${chip("c-ok", "找到 Codex")} <span class="small muted">${esc(k.codex)}</span>` : `${chip("c-warn", "找不到 Codex")} 請先安裝 Codex CLI，並在終端機執行 <code>codex login</code> 用 ChatGPT 帳號登入；或在下方「連線方式」改用 Claude 方案或 OpenRouter。`}</p>
     <p class="small muted">Codex 每個請求都會帶上自己的固定說明，固定負擔比 Claude 方案大（每次約一萬 token），也比較快用完額度。額度用完或連線失敗時會自動等待再接著翻；沒登入會立刻停下來告訴你。Codex 不回報定價，所以畫面上不顯示金額。還沒有整本書實測過，目前是實驗功能。</p></div>`;
-  // ADR-105: agy is not offered; a connection still set to it (an older .env) is told why and asked to choose another
+  // ADR-105: raw agy proxy is not offered; a connection still set to it (an older .env) is told why and asked to choose another
   const agyCard = `<div class="card"><strong>Antigravity（agy）已停用</strong>
     <p class="issue">${esc(k.disabled || "")}</p>
-    <p class="small">出處：Google 的 <a href="https://antigravity.google/docs/faq/" target="_blank" rel="noopener">Antigravity 常見問題</a>。在下方「連線方式」選另一種（例如 Gemini API），按套用。</p></div>`;
+    <p class="small">出處：Google 的 <a href="https://antigravity.google/docs/faq/" target="_blank" rel="noopener">Antigravity 常見問題</a>。在下方「連線方式」改選「Antigravity Translation Agent（agy + MCP）」或「Gemini API」，按套用。</p></div>`;
+  const agyAgentCard = `<div class="card"><strong>Antigravity Translation Agent（agy + MCP）</strong>
+    <p>保留官方完整的 <code>agy</code> Agent 執行環境與內建工具，按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 <code>agy -p</code> 透過 <code>ncte</code> MCP 工具完成任務；NCTE 負責記憶管理、防劇透可見性、結構驗證與程式 QA。不需要 API 金鑰，NCTE 不另外收費。</p>
+    <p>${k.agy ? `${chip("c-ok", "找到 agy")} <span class="small muted">${esc(k.agy)}</span>` : `${chip("c-warn", "找不到 agy")} 請先安裝並登入 Antigravity CLI（<code>agy</code>）。`}
+      ${k.mcp === true ? chip("c-ok", "已註冊 ncte MCP") : k.mcp === false ? `${chip("c-warn", "尚未註冊 ncte MCP")} <span class="small">請在終端機執行 <code>agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp</code></span>` : chip("c-unk", "無法檢查 MCP 狀態")}</p>
+    <p class="small">模型：<select id="agyModel">${(k.agy_models || []).map(m => `<option value="${esc(m.id)}" ${k.agy_model === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select> <button class="btn" id="saveAgyModel">儲存模型</button></p>
+    <p class="small muted">合規說明：此模式不拔除官方工具、不做 raw model proxy，符合 Google <a href="https://antigravity.google/terms" target="_blank" rel="noopener">Antigravity 服務條款</a>。</p></div>`;
   view.innerHTML = `<h2>設定</h2>
-    ${claude ? claudeCard : local ? localCard : codex ? codexCard : agy ? agyCard : `<div class="card"><strong>${label} 金鑰</strong>
+    ${claude ? claudeCard : local ? localCard : codex ? codexCard : agy ? agyCard : agyAgent ? agyAgentCard : `<div class="card"><strong>${label} 金鑰</strong>
     ${fal ? "" : gemini ? `<p>NCTE 直接連 Google 的 Gemini API（Google AI Studio 金鑰），預設用 <code>gemini/gemini-3.8-flash</code>。費用由 Google 依用量向你收，NCTE 不另外收費。</p>
       <ol class="small"><li>到 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> 登入並建立一把 API 金鑰。</li>
       <li>在 AI Studio 為這個專案設定帳單（Google 的說明：連結帳單帳戶並預付，最少 US$5）。免費方案有用量限制，而且 Google 說明付費方案的提示與回應才不會被用來改進 Google 的產品；翻書請用付費方案。</li>
@@ -155,6 +163,7 @@ async function settingsView() {
     <div class="card"><strong>翻譯設定</strong><p>模型與推理程度用預設（目前測試結果最好的組合），不需要選。${plan ? "" : "預算上限會依每本書估價的「最多」金額自動設定，到了會先停下來問你。"}</p></div>
     <details class="card" ${plan ? "" : "open"}><summary><strong>連線方式</strong> <span class="muted small">有 Claude 訂閱用 Claude 方案；沒有的話用 OpenRouter 付費</span></summary>
     <p><select id="provider"><option value="claude" ${claude ? "selected" : ""}>Claude 方案（用 Claude 訂閱額度，不需金鑰；建議）</option>
+    <option value="agy_agent" ${agyAgent ? "selected" : ""}>Antigravity Translation Agent（agy + MCP，官方完整環境，不需金鑰）</option>
     <option value="codex" ${codex ? "selected" : ""}>Codex（ChatGPT 方案，用 ChatGPT 訂閱額度，不需金鑰；實驗）</option>
     <option value="gemini" ${gemini ? "selected" : ""}>Gemini API（Google AI Studio 金鑰，Google 依用量收費）</option>
     <option value="openrouter" ${!fal && !plan && !gemini ? "selected" : ""}>OpenRouter（Gemini，需要金鑰並儲值）</option>
@@ -164,6 +173,10 @@ async function settingsView() {
     ${fal ? `<p class="small">費用由 fal 結算；估價參考 OpenRouter 價目，實際帳單以 fal 為準。此處不提供 fal 餘額查詢。</p>` : ""}</details>`;
   if ($("#saveCross")) $("#saveCross").onclick = async () => {
     try { await api("settings/cross", {model: $("#cross").value}); toast("已套用"); settingsView(); }
+    catch (e) { toast(e.message); }
+  };
+  if ($("#saveAgyModel")) $("#saveAgyModel").onclick = async () => {
+    try { await api("settings/agy-model", {model: $("#agyModel").value}); toast("已儲存模型"); settingsView(); }
     catch (e) { toast(e.message); }
   };
   $("#saveProvider").onclick = async () => {
@@ -235,7 +248,7 @@ async function overviewView(id) {
   const o = await loadBook(id, "overview");
   const stat = (label, v, extra = "") => `<div class="card stat"><span class="muted small">${label}</span><b>${v}</b>${extra}</div>`;
   // before anything is translated the counts are all zero: only the start card
-  view.innerHTML = `<div class="card" id="runcard"><p class="muted">讀取翻譯狀態…</p></div>${!o.translated && !o.runs.length ? "" : `<div class="row">
+  view.innerHTML = `<div class="card" id="runcard"><p class="muted">讀取翻譯狀態…</p></div><div id="officialcard"></div>${!o.translated && !o.runs.length ? "" : `<div class="row">
     ${stat("已翻譯", `${o.translatable ? Math.round(100 * o.translated / o.translatable) : 0}%`, `<span class="small muted">${o.translated} / ${o.translatable} 段</span>`)}${stat("這本書總共花費", "US$" + o.spent_usd.toFixed(2), `<span class="small muted">所有執行加總${o.plan_usd ? `；另有 Claude 方案照定價約 US$${o.plan_usd.toFixed(2)}（不另收費）` : ""}</span>`)}${planStat(o.plan_usage)}
     ${stat("有疑點的段落", o.flagged_units, `<a class="small" href="#/b/${id}/review?f=flagged">去看</a>`)}${o.conflict_units ? stat("規則互相牽制", o.conflict_units, `<span class="small muted">退回後譯文沒改，不算錯誤</span>`) : ""}
     ${stat("可再確認的譯法", o.pending_names, `<a class="small" href="#/b/${id}/names">去看看</a>`)}
@@ -245,6 +258,45 @@ async function overviewView(id) {
       <td>${esc(RUNSTATUS[r.status] || r.status)}</td><td class="mono">${r.pending}</td><td class="mono">$${(r.cost_usd || 0).toFixed(3)}</td></tr>`).join("")}
     </table></div></details>`}`;
   await runCard(id, o);
+  await officialCard(id);
+}
+async function officialCard(id) {
+  const box = $("#officialcard"); if (!box) return;
+  let st;
+  try { st = await api(`book/${id}/official`); } catch { return; }
+  box.innerHTML = `<details class="card" ${st.aligned ? "open" : ""}><summary><strong>官方中文版對齊（半代理系列）</strong> <span class="muted small">${st.aligned ? `已對齊 ${st.aligned_units} 段` : "選用：供前幾集已有官方中文版的系列沿用譯名與口吻"}</span></summary>
+    <p class="small">${st.aligned
+      ? `官方版：<b>${esc(st.official_title || "")}</b>・對齊 <b>${st.aligned_units}</b> 段・官方譯名 <b>${st.official_glossary}</b> 筆・官方稱呼 <b>${st.official_address}</b> 筆・口吻範例 <b>${st.voice_examples}</b> 句`
+      : "尚未對齊官方中文版。先用「只讀建立系列記憶」讀完這集日文原書，再上傳同集官方繁中 EPUB 進行對齊。"}</p>
+    <p class="small"><label class="btn">上傳並對齊官方繁中 EPUB<input type="file" id="offFile" accept=".epub" hidden></label>
+      ${st.aligned ? ` <button class="btn" id="offExtract">從對齊段落抽取官方譯名與稱呼</button>` : ""}
+      <span id="offMsg" class="muted"></span></p>
+    <p class="small muted">優先序：人工修改 &gt; 官方中文版 &gt; 模型自動定名。兩邊逐字出現才會寫入。</p></details>`;
+  const f = $("#offFile");
+  if (f) f.onchange = async () => {
+    const file = f.files[0]; if (!file) return;
+    const msg = $("#offMsg"); msg.textContent = " 上傳與對齊中…";
+    try {
+      const r = await fetch(`/api/book/${id}/official/import`, {
+        method: "POST",
+        headers: {"X-NCTE-Token": TOKEN, "X-Filename": encodeURIComponent(file.name)},
+        body: file,
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || r.status);
+      toast(`已對齊 ${data.aligned} 段`);
+      officialCard(id);
+    } catch (e) { msg.textContent = " 對齊失敗：" + e.message; }
+  };
+  const ex = $("#offExtract");
+  if (ex) ex.onclick = async () => {
+    const msg = $("#offMsg"); msg.textContent = " 抽取官方譯名中…";
+    try {
+      const data = await api(`book/${id}/official/extract`, {});
+      toast(`寫入譯名 ${data.names_applied} 筆、稱呼 ${data.address_applied} 筆`);
+      officialCard(id);
+    } catch (e) { msg.textContent = " 抽取失敗：" + e.message; }
+  };
 }
 async function runCard(id, o) {
   clearTimeout(poll);
@@ -252,7 +304,7 @@ async function runCard(id, o) {
   const p = await api(`book/${id}/run`), r = p.run;
   const money = v => "US$" + (+v || 0).toFixed(2);
   // a run on the Claude plan is not billed: say what it used at list price instead of a spend against a budget
-  const cost = r => r.provider === "local" ? `本機模型・<b>不收費</b>` : r.provider === "codex" ? `Codex 方案（不另收費）` : r.provider === "agy" ? `Antigravity 方案（不另收費）` : r.provider === "claude" ? `Claude 方案・照定價約 <b>${money(r.plan_usd)}</b>（不另收費）`
+  const cost = r => r.provider === "local" ? `本機模型・<b>不收費</b>` : r.provider === "codex" ? `Codex 方案（不另收費）` : r.provider === "agy_agent" ? `Antigravity Translation Agent（不另收費）` : r.provider === "agy" ? `Antigravity 方案（不另收費）` : r.provider === "claude" ? `Claude 方案・照定價約 <b>${money(r.plan_usd)}</b>（不另收費）`
     : `已花 <b>${money(r.spent_usd)}</b>（上限 ${money(r.budget_usd)}）`;
   const bars = (p.stages || []).map(s => { const pc = Math.round(100 * s.done / s.total);
     return `<div class="small" style="margin-top:6px">${esc(s.label)}　${s.done} / ${s.total}${s.failed ? `　<span class="issue">失敗 ${s.failed}</span>` : ""}<div class="bar"><i style="width:${pc}%"></i></div></div>`; }).join("");
@@ -281,8 +333,8 @@ async function runCard(id, o) {
       <ol class="flow small"><li>先把整本讀完：誰在說話、對誰說、角色、稱呼、人物關係（這時還看不到譯文）</li>
         <li>決定名字與稱呼的譯法（自動，不會停下來問）</li><li>一個場景一個場景翻譯，翻完自動檢查、審稿</li></ol>
       <p class="small muted">讀的過程中，「故事進度」「角色檔案」「人物關係圖」會一路長出內容。中途可以暫停，之後接著做。</p>
-      ${k.set ? "" : `<p class="issue">還沒設定金鑰：<a href="#/settings">去設定</a></p>`}
-      <button class="btn primary big" id="start" disabled>開始翻譯</button>`;
+      ${k.set ? "" : `<p class="issue">還沒設定金鑰或連線工具：<a href="#/settings">去設定</a></p>`}
+      <button class="btn primary big" id="start" disabled>開始翻譯</button> <button class="btn" id="startReadOnly" disabled>只讀建立系列記憶（不翻譯）</button>`;
   } else {
     const st = RUNSTATUS[r.status] || r.status;
     let action = "";
@@ -292,6 +344,7 @@ async function runCard(id, o) {
         <button class="btn primary" data-go data-budget="${Math.max(more, r.budget_usd + 1)}">把上限提高到 ${money(Math.max(more, r.budget_usd + 1))} 並繼續</button>`; }
     else if (r.status === "running_elsewhere") action = `<p class="small">${esc(p.elsewhere.source)}（pid ${esc(p.elsewhere.pid)}）正在翻譯這本書；這裡不能同時繼續，等它結束或在那邊暫停後再回來。</p>`;
     else if (r.status !== "completed") action = `<button class="btn primary" data-go>繼續翻譯</button>`;
+    else if (r.read_only && !o.translated) action = `<p class="small">只讀完成：系列記憶（人物、關係、體例、術語與定名）已建立，未進行翻譯。你可以上傳官方中文版對齊，或開始翻譯這本。</p><button class="btn primary" id="startFull">開始翻譯這本</button>`;
     else if (r.unanswered) action = `<p class="small">對照校稿有 ${r.unanswered} 段沒拿到判定，還不算看過。繼續只會補問這些段落。</p><button class="btn primary" data-go>補問沒判定的段落</button>`;
     else if (r.unasked) action = `<p class="small">整本書的整理步驟（讀完後的整理、同形異義詞）有 ${r.unasked} 項的請求失敗、沒問到（翻譯之前已經再問過一次），這些步驟還不算做完。繼續只會補問這些項目；翻譯已經做完，補問到的結果翻譯沒有讀到，會記一筆「翻譯之後才問到」，校稿與之後新的執行會用到。</p><button class="btn primary" data-go>補問沒問到的項目</button>`;
     body = `<div class="run-now"><strong>${esc(st)}</strong><span class="muted small">最近一次執行：${cost(r)}</span></div>
@@ -308,6 +361,8 @@ async function runCard(id, o) {
     try { await api(`run/${r.id}/continue`, b ? {budget: +b} : {}); runCard(id, o); } catch (err) { toast(err.message); }
   });
   on("#start", async () => { try { await api(`book/${id}/start`, {}); runCard(id, o); } catch (err) { toast(err.message); } });
+  on("#startReadOnly", async () => { try { await api(`book/${id}/start`, {read_only: true}); runCard(id, o); } catch (err) { toast(err.message); } });
+  on("#startFull", async () => { try { await api(`book/${id}/start`, {read_only: false}); runCard(id, o); } catch (err) { toast(err.message); } });
   on("#exp", async () => {
     const out = $("#expres"); out.textContent = "匯出並檢查中…";
     try { const x = await api(`book/${id}/export`, {});
@@ -319,12 +374,12 @@ async function runCard(id, o) {
   if ($("#est")) {
     try { const e = await api(`book/${id}/estimate`, {});
       // Claude Code answers more slowly (a whole book took about 6 hours, waits for the plan's usage window aside)
-      const slow = e.provider === "claude" || e.provider === "codex" || e.provider === "agy" ? 2.5 : e.provider === "local" ? 6 : 1;
+      const slow = e.provider === "claude" || e.provider === "codex" || e.provider === "agy" || e.provider === "agy_agent" ? 2.5 : e.provider === "local" ? 6 : 1;
       const lo = Math.max(5, Math.round(e.units * .025 * slow)), hi = Math.max(10, Math.round(e.units * .035 * slow * 1.15));
       const t = m => m < 60 ? `${m} 分鐘` : `${(m / 60).toFixed(1)} 小時`;
-      $("#est").innerHTML = `<div><b>${e.units}</b> 段要翻譯</div>${e.provider === "codex" ? `<div>使用你的 ChatGPT 方案額度（Codex），<b>不另收費</b>；額度用完或連線失敗會自動等待再繼續。</div>` : e.provider === "local" ? `<div>在這台電腦上翻譯，<b>不收費</b>；速度看你的電腦與模型，一本書通常要好幾個小時。</div>` : e.provider === "claude" ? `<div>使用你的 Claude 方案額度，<b>不另收費</b>；額度用完會自動等重置再繼續。</div>${e.plan_low_usd != null ? `<div>照定價約 <b>${money(e.plan_low_usd)}–${money(e.plan_high_usd)}</b>（不另收費；依你之前的 Claude 方案執行換算）</div>` : ""}` : `<div>預估費用約 <b>${money(e.estimate_usd)}</b>，最多約 ${money(e.high_usd)}${e.calibrated ? "（依你之前的實際花費校正）" : "（還沒有實際花費可以校正，偏保守）"}</div>${e.provider === "gemini" ? `<div class="small muted">Gemini API 不回報價格，這是用 OpenRouter 公開價目換算的；實際以 Google 帳單為準。</div>` : ""}`}
-        <div>預估時間約 <b>${t(lo)}–${t(hi)}</b></div>${["claude", "codex", "agy"].includes(e.provider) ? "" : `<div class="small muted">預算上限自動設為 ${money(e.budget_usd)}，到了會先停下來問你。</div>`}`;
-      const k = await api("settings"); $("#start").disabled = !k.set || !e.units;
+      $("#est").innerHTML = `<div><b>${e.units}</b> 段要翻譯</div>${e.provider === "agy_agent" ? `<div>使用 Antigravity Translation Agent（agy + MCP），<b>不另收費</b>；按階段開獨立 Agent 對話完成。</div>` : e.provider === "codex" ? `<div>使用你的 ChatGPT 方案額度（Codex），<b>不另收費</b>；額度用完或連線失敗會自動等待再繼續。</div>` : e.provider === "local" ? `<div>在這台電腦上翻譯，<b>不收費</b>；速度看你的電腦與模型，一本書通常要好幾個小時。</div>` : e.provider === "claude" ? `<div>使用你的 Claude 方案額度，<b>不另收費</b>；額度用完會自動等重置再繼續。</div>${e.plan_low_usd != null ? `<div>照定價約 <b>${money(e.plan_low_usd)}–${money(e.plan_high_usd)}</b>（不另收費；依你之前的 Claude 方案執行換算）</div>` : ""}` : `<div>預估費用約 <b>${money(e.estimate_usd)}</b>，最多約 ${money(e.high_usd)}${e.calibrated ? "（依你之前的實際花費校正）" : "（還沒有實際花費可以校正，偏保守）"}</div>${e.provider === "gemini" ? `<div class="small muted">Gemini API 不回報價格，這是用 OpenRouter 公開價目換算的；實際以 Google 帳單為準。</div>` : ""}`}
+        <div>預估時間約 <b>${t(lo)}–${t(hi)}</b></div>${["claude", "codex", "agy", "agy_agent"].includes(e.provider) ? "" : `<div class="small muted">預算上限自動設為 ${money(e.budget_usd)}，到了會先停下來問你。</div>`}`;
+      const k = await api("settings"); $("#start").disabled = !k.set || !e.units; if ($("#startReadOnly")) $("#startReadOnly").disabled = !k.set || !e.units;
     } catch (err) { $("#est").textContent = "無法估價：" + err.message; }
   }
   const here = location.hash.startsWith(`#/b/${id}/overview`) || location.hash === `#/b/${id}`;
@@ -1009,7 +1064,7 @@ async function glossaryView(id) {
 route();
 
 // How much of the user's own plan this book used (each plan differs, so a share of the window, not an amount).
-const PLAN_NAMES = {claude: "Claude 方案", codex: "Codex（ChatGPT 方案）", agy: "Antigravity 方案"};
+const PLAN_NAMES = {claude: "Claude 方案", codex: "Codex（ChatGPT 方案）", agy: "Antigravity 方案", agy_agent: "Antigravity Translation Agent"};
 const WINDOW_NAMES = {weekly: "每週", "5h": "5 小時", daily: "每日"};
 function planStat(pu) {
   const entries = Object.entries(pu || {});

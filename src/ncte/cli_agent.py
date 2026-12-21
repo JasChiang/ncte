@@ -49,6 +49,49 @@ def agent_resume(workspace: WS) -> None:
     _echo({"resumed": rid, "pid": runner.start_detached(workspace, run_id=rid)})
 
 
+@agent_app.command("agy")
+def agent_agy(
+    epub: Annotated[str, typer.Argument(help="Source EPUB (DRM-free)")],
+    workspace: WS,
+    model: Annotated[str, typer.Option("--model", help="Antigravity model slug (e.g. gemini-4-hydrogen-medium)")] = "gemini-4-hydrogen-medium",
+    limit_units: Annotated[int | None, typer.Option("--limit-units", help="Only the first N body units")] = None,
+    read_only: Annotated[bool, typer.Option("--read-only", help="Build series memory only and stop before translating")] = False,
+    max_tasks: Annotated[int, typer.Option("--max-tasks", help="Max tasks per Antigravity agent session")] = 12,
+) -> None:
+    """Run NCTE with Antigravity (`agy -p` + MCP) as phase-scoped Translation Agent sessions (ADR-118)."""
+    import threading
+
+    from .agent import agy_driver, runner
+
+    done = threading.Event()
+    stop = threading.Event()
+    result: dict[str, object] = {}
+    err: list[BaseException] = []
+
+    def engine() -> None:
+        try:
+            result.update(runner.serve(workspace, Path(epub).expanduser().resolve(), limit=limit_units,
+                                       read_only=read_only, stop=stop, log=typer.echo))
+        except BaseException as exc:
+            err.append(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=engine, daemon=True)
+    t.start()
+    try:
+        sessions = agy_driver.drive_queue(workspace, model=model, engine_done=done, stop=stop,
+                                          log=typer.echo, max_tasks_per_session=max_tasks)
+    except KeyboardInterrupt:
+        stop.set()
+        t.join(timeout=10)
+        raise typer.Exit(130) from None
+    t.join()
+    if err:
+        raise err[0]
+    _echo({"run": result, "sessions": len(sessions)})
+
+
 @agent_app.command("serve", hidden=True)
 def agent_serve(workspace: WS, epub: Annotated[str | None, typer.Option("--epub")] = None,
                 book: Annotated[str | None, typer.Option("--book")] = None,

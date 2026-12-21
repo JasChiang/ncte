@@ -1089,3 +1089,14 @@
   1. 維持停用直接把 `agy` 當成後端模型代理的 `NCTE_LLM_PROVIDER=agy`（避開 raw model proxy 灰線），更新 `AGY_DISABLED`／`AGY_DISABLED_ZH` 與 `README.md` 反映最新條款，指引使用者改用 MCP + Skill 或 Gemini API。
   2. 補齊 Antigravity 原生 MCP + Skill 整合：在 repo 內放 `.agents/skills/ncte-translate/SKILL.md` 供 `agy` 自動發現、同步更新 `skills/ncte-translate/SKILL.md`、`ncte_next_task` 加入最長 5 秒輪詢等待減少空轉輪次，並新增 `read_only` 與官方中文版 MCP 工具。
   3. 本機實測以未修改的 `agy 1.6.1`（`gemini-4-hydrogen-medium`）搭配 `agy mcp add ncte` 完成 `tests/fixtures/basic.epub` 端到端翻譯與匯出（詳見 `docs/changelog.md`）。
+
+## ADR-118（2026-12-21）：GUI 與 CLI 新增 Antigravity Translation Agent（`agy_agent`）、只讀模式與官方中文版對齊
+- 背景：使用者希望在 GUI 直接一鍵使用 `agy`、只讀模式與官方中文版對齊，同時評估將 `agy` 定位成保留完整官方 Agent 環境、按階段／任務處理的 Translation Agent（不拔工具、不做通用模型轉接器）。
+- 決定：
+  1. **保留舊 `agy` 停用（ADR-105），另設 `provider = "agy_agent"`**：不復活 raw model proxy；`agy_agent` 透過新模組 `src/ncte/agent/agy_driver.py` 呼叫未修改的官方 `agy -p`（保留完整工具與 `ncte-translate` skill），依階段（`read` / `post_read` / `translate` / `check`）開立獨立、有上限（預設 12 題）的 Translation Agent session 透過 `ncte` MCP 工具領題並回傳答案；NCTE 引擎仍負責記憶管理、防劇透可見性、Pydantic 驗證與程式 QA。
+  2. **CLI 與設定**：`config.py` 新增 `agy_agent`、`agy_agent_model`（預設 `gemini-4-hydrogen-medium`）與 `NCTE_AGY_AGENT_MODEL`；`cli_agent.py` 新增 `ncte agent agy BOOK -w WS`；`orchestrator.py` 捕捉 `InterruptedError` 以支援 `agy_agent` 乾淨暫停與續跑。
+  3. **GUI 後端與前端**：
+     - 設定頁新增 `Antigravity Translation Agent（agy + MCP）` 連線方式、MCP 註冊狀態檢查與模型選擇（`/api/settings/agy-model`）。
+     - 總覽頁新增「只讀建立系列記憶（不翻譯）」按鈕（`POST /api/book/<id>/start` 帶 `{read_only: true}`）與只讀完成後的「開始翻譯這本」入口。
+     - 總覽頁新增「官方中文版對齊（半代理系列）」折疊卡片，支援上傳並對齊官方繁中 EPUB（`POST /api/book/<id>/official/import`）、檢視狀態（`GET /api/book/<id>/official`）與抽取官方譯名／稱呼（`POST /api/book/<id>/official/extract`）。
+- 限制：在 GUI 中「從對齊段落抽取官方譯名與稱呼」若當前連線方式為 `agy_agent`，需暫切 API／Claude／Codex 來源或改用 CLI `ncte official extract`；單次 `agy_agent` session 仍由 `agy -p` 的 MCP 迴圈驅動，尚未改成讓 Agent 直接讀寫整章檔案（保留引擎的防劇透可見性與逐項驗證）。

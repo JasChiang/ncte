@@ -38,14 +38,17 @@ def default_client(cfg: Config) -> Any:
 
 
 class Runner:
-    def __init__(self, cfg: Config, client_factory: Callable[[Config], Any] | None = None, *, client: str = "openrouter"):
+    def __init__(self, cfg: Config, client_factory: Callable[[Config], Any] | None = None, *, client: str = "openrouter",
+                 agy_session_fn: Callable[..., dict[str, Any]] | None = None):
         self.cfg = cfg
         self.client_factory = client_factory or default_client
         self.client = client  # recorded on the run ("fake" in tests)
+        self.agy_session_fn = agy_session_fn
         self._left: dict[str, float] = {}
         self.lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.orch: Any = None
+        self._stop: threading.Event | None = None
         self.run_id: str | None = None
         self.book_id: str | None = None
         self.error: str | None = None
@@ -63,21 +66,30 @@ class Runner:
         return client
 
     # ------------------------------------------------------------ estimate / start / continue / pause
-    def options(self, budget: float) -> Any:
+    def options(self, budget: float, *, read_only: bool = False) -> Any:
         from ..translation.orchestrator import RunOptions
 
-        return RunOptions(mode="context", model=self.cfg.openrouter.model, budget_usd=budget, client="fake" if self.client == "fake" else self.cfg.openrouter.provider)
+        return RunOptions(mode="context", model=self.cfg.openrouter.model, budget_usd=budget,
+                          client="fake" if self.client == "fake" else self.cfg.openrouter.provider,
+                          read_only=read_only)
 
     def estimate(self, ws: Any, ref: str) -> dict[str, Any]:
         from ..translation.dryrun import dry_run
 
         conn, book = ws.open_book(ref)
         history = [ws.series_conn(r[0]) for r in ws.lib.execute("SELECT id FROM series").fetchall()]
+        if self.cfg.openrouter.provider == "agy_agent":
+            from ..agent.client import AgentClient
+            from ..agent.tasks import TaskQueue
+
+            est_client: Any = AgentClient(TaskQueue(ws.root), model_id=self.cfg.openrouter.model)
+        else:
+            est_client = self.client_factory(self.cfg)
         plan = dry_run(conn, self.cfg, book, self.options(self.cfg.openrouter.per_book_budget_usd),
-                       self.client_factory(self.cfg), log=lambda m: None, history=history)
+                       est_client, log=lambda m: None, history=history)
         return estimate_view(plan, self.cfg.openrouter.provider)
 
-    def start(self, ws: Any, ref: str) -> str:
+    def start(self, ws: Any, ref: str, *, read_only: bool = False) -> str:
         from ..translation.orchestrator import create_run
 
         with self.lock:
@@ -85,8 +97,8 @@ class Runner:
                 raise NCTEError("另一本書正在翻譯，請等它完成或先暫停")
             conn, book = ws.open_book(ref)
             _not_elsewhere(conn)
-            budget = self.estimate(ws, ref)["budget_usd"]
-            rid = create_run(conn, self.cfg, book, self.options(budget))
+            budget = 1e9 if self.cfg.openrouter.provider == "agy_agent" else self.estimate(ws, ref)["budget_usd"]
+            rid = create_run(conn, self.cfg, book, self.options(budget, read_only=read_only))
             self._launch(rid, book.id)
             return rid
 
@@ -116,14 +128,17 @@ class Runner:
 
     def pause(self) -> bool:
         """Stops after the request in flight (scenes and batches are never cut in half)."""
-        if self.busy and self.orch is not None:
-            self.orch._stop_reason = "interrupted"
+        if self.busy and (self.orch is not None or self._stop is not None):
+            if self.orch is not None:
+                self.orch._stop_reason = "interrupted"
+            if self._stop is not None:
+                self._stop.set()
             self.log.append("暫停中：等目前這個請求完成…")
             return True
         return False
 
     def _launch(self, run_id: str, book_id: str) -> None:
-        self.run_id, self.book_id, self.error, self.orch = run_id, book_id, None, None
+        self.run_id, self.book_id, self.error, self.orch, self._stop = run_id, book_id, None, None, None
         self.log.clear()
         self.thread = threading.Thread(target=self._work, args=(run_id,), daemon=True, name=f"ncte-{run_id}")
         self.thread.start()
@@ -135,12 +150,39 @@ class Runner:
         from ..workspace import Workspace
 
         ws = Workspace(self.cfg)  # connections of its own: the server thread keeps reading
+        driver_thread: threading.Thread | None = None
+        engine_done = threading.Event()
+        driver_err: list[BaseException] = []
         try:
             conn = ws.find_run(run_id)
             row, cfg, opts = load_run(conn, run_id)
             cfg.app.workspace = str(self.cfg.workspace)
             cls = ContextOrchestrator if opts.mode == "context" else Orchestrator
-            self.orch = cls(conn, cfg, self.make_client(cfg), resolve_book(conn, row["book_id"]), run_id, opts,
+            if opts.client == "agy_agent" and self.client != "fake":
+                from ..agent import agy_driver
+                from ..agent.client import AgentClient
+                from ..agent.tasks import TaskQueue
+
+                stop_ev = threading.Event()
+                self._stop = stop_ev
+                queue = TaskQueue(ws.root)
+                client: Any = AgentClient(queue, model_id=cfg.openrouter.model, stop=stop_ev.is_set)
+                session_fn = self.agy_session_fn or agy_driver.run_agy_session
+
+                def drive() -> None:
+                    try:
+                        agy_driver.drive_queue(ws.root, model=cfg.openrouter.agy_agent_model,
+                                               engine_done=engine_done, stop=stop_ev,
+                                               log=self.log.append, session_fn=session_fn)
+                    except BaseException as exc:
+                        driver_err.append(exc)
+                        stop_ev.set()
+
+                driver_thread = threading.Thread(target=drive, daemon=True, name=f"ncte-agy-{run_id}")
+                driver_thread.start()
+            else:
+                client = self.make_client(cfg)
+            self.orch = cls(conn, cfg, client, resolve_book(conn, row["book_id"]), run_id, opts,
                             log=self.log.append)
             self.orch.lock_source = "gui"
             self.orch.run()
@@ -149,6 +191,14 @@ class Runner:
 
             self.error = redact(f"{type(exc).__name__}: {exc}", get_api_key())
         finally:
+            engine_done.set()
+            if driver_thread is not None:
+                driver_thread.join(timeout=10)
+            if driver_err and not self.error:
+                from ..config import get_api_key, redact
+
+                self.error = redact(f"{type(driver_err[0]).__name__}: {driver_err[0]}", get_api_key())
+            self._stop = None
             ws.close()
 
     # ------------------------------------------------------------ progress
@@ -196,7 +246,8 @@ class Runner:
                 except Exception:
                     self._left[row["id"]] = 0.0
             left = self._left[row["id"]]
-        provider = (json.loads(row["config_json"]).get("_run_options") or {}).get("client")
+        run_opts = json.loads(row["config_json"]).get("_run_options") or {}
+        provider = run_opts.get("client")
         unanswered = 0  # paragraphs proofreading left without a verdict: continuing asks only them (ADR-098)
         if (pj := conn.execute("SELECT checkpoint_json FROM jobs WHERE run_id=? AND stage='proofread' AND "
                                "status='partial'", (row["id"],)).fetchone()) is not None:
@@ -208,6 +259,7 @@ class Runner:
             "SELECT checkpoint_json FROM jobs WHERE run_id=? AND status='partial' AND stage!='proofread'", (row["id"],)))
         return {"run": {"id": row["id"], "status": status, "budget_usd": row["budget_usd"], "spent_usd": round(spent, 4),
                         "left_usd": left, "model": row["model"], "started_at": row["started_at"], "provider": provider,
+                        "read_only": bool(run_opts.get("read_only")),
                         "plan_usd": round(run_plan_usd(conn, [row["id"]]), 2), "unanswered": unanswered, "unasked": unasked},
                 "stages": stages, "busy": live, "other_busy": (self.busy and not live) or elsewhere is not None,
                 "elsewhere": elsewhere,

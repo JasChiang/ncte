@@ -51,7 +51,11 @@ class App:
         if parts == ["library"]:
             return data.library(self.ws)
         if parts == ["settings"]:
+            from ..config import AGY_AGENT_MODELS
+
             return {**manage.key_status(self.env_path, self.ws.cfg.openrouter.provider),
+                    "agy_model": self.ws.cfg.openrouter.agy_agent_model,
+                    "agy_models": [{"id": m, "label": lbl} for m, lbl in AGY_AGENT_MODELS],
                     "cross": manage.cross_status(self.ws.cfg)}
         if parts == ["balance"]:
             return manage.balance(self.runner.client_factory(self.ws.cfg))
@@ -80,12 +84,20 @@ class App:
                 return data.proposals(conn, book, include_done=q.get("all") == "1")
             if what == "run":
                 return self.runner.progress(self.ws, conn, book.id)
+            if what == "official":
+                from ..analysis.official import official_status
+
+                return official_status(conn, book.id)
             if what == "download":
                 return File(manage.exported_file(self.ws.cfg, book))
         raise KeyError(path)
 
     def upload(self, filename: str, body: bytes) -> Any:
         return manage.save_upload(self.ws, filename, body)
+
+    def upload_official(self, book_id: str, filename: str, body: bytes) -> Any:
+        conn, book = self.book(book_id)
+        return manage.import_official_upload(conn, self.ws, book, filename, body)
 
     def post(self, path: str, body: dict[str, Any]) -> Any:
         parts = [p for p in path.split("/") if p][1:]
@@ -97,6 +109,10 @@ class App:
             if self.runner.busy:
                 raise NCTEError("請先暫停翻譯再切換連線方式")
             return manage.set_provider(self.env_path, self.ws.cfg, str(body.get("provider", "")))
+        if parts == ["settings", "agy-model"]:
+            if self.runner.busy:
+                raise NCTEError("請先暫停翻譯再切換模型")
+            return manage.set_agy_model(self.env_path, self.ws.cfg, str(body.get("model", "")))
         if parts == ["settings", "cross"]:
             if self.runner.busy:
                 raise NCTEError("請先暫停翻譯再更改交叉校稿")
@@ -114,11 +130,22 @@ class App:
             if parts[2] == "estimate":
                 return self.runner.estimate(self.ws, parts[1])
             if parts[2] == "start":
-                return {"run_id": self.runner.start(self.ws, parts[1])}
+                return {"run_id": self.runner.start(self.ws, parts[1], read_only=bool(body.get("read_only")))}
             if self.runner.busy and self.runner.book_id == parts[1]:
                 raise NCTEError("翻譯進行中，完成或暫停後再匯出")
             conn, book = self.book(parts[1])
             return manage.export(conn, self.ws.cfg, book)
+        if len(parts) == 4 and parts[0] == "book" and parts[2] == "official" and parts[3] == "extract":
+            if self.runner.busy:
+                raise NCTEError("翻譯進行中，完成或暫停後再抽取官方譯名")
+            from ..analysis.official import extract_official_naming, official_status
+
+            conn, book = self.book(parts[1])
+            if self.ws.cfg.openrouter.provider == "agy_agent" and self.runner.client != "fake":
+                raise NCTEError("抽取官方譯名請先切換到 API／Claude／Codex 連線方式，或使用 `ncte official extract` 指令")
+            client = self.runner.client_factory(self.ws.cfg)
+            res = extract_official_naming(conn, self.ws.cfg, book, client, log=lambda _: None)
+            return {**res, "status": official_status(conn, book.id)}
         if len(parts) >= 4 and parts[0] == "book":
             conn, book = self.book(parts[1])
             kind, ident = parts[2], parts[3]
@@ -201,6 +228,15 @@ def make_handler(app: App, port: int) -> type[BaseHTTPRequestHandler]:
                     return
                 raw = self.rfile.read(n) if n else b""
                 self._api(lambda: app.upload(unquote(self.headers.get("X-Filename", "")), raw))
+                return
+            path_parts = [p for p in url.path.split("/") if p]
+            if len(path_parts) == 5 and path_parts[:2] == ["api", "book"] and path_parts[3:] == ["official", "import"]:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > manage.MAX_UPLOAD:
+                    self._json(413, {"error": "檔案太大"})
+                    return
+                raw = self.rfile.read(n) if n else b""
+                self._api(lambda: app.upload_official(path_parts[2], unquote(self.headers.get("X-Filename", "")), raw))
                 return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
