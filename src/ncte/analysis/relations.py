@@ -33,6 +33,7 @@ PAIRS_PER_REQUEST = 8
 MAX_EVIDENCE = 10  # per kind and pair
 MAX_PASSAGES = 3  # source paragraphs naming a member's group together with the other person
 PAIR_PASSAGES = 6  # source passages where the two appear together (talked about or named together first)
+MAX_CONTEXT = 10  # third-party identity relations/facts shown as cross-check context (no ref, not citable)
 
 
 def _names(c: sqlite3.Row, proper: set[str]) -> set[str]:
@@ -57,11 +58,16 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
     def pair(a: str, b: str) -> dict[str, Any]:
         k = (a, b) if a < b else (b, a)
         return pairs.setdefault(k, {"a": k[0], "b": k[1], "notes": [], "facts": [], "address": [], "together": 0, "via": {},
-                                    "passages": []})
+                                    "passages": [], "context": []})
 
+    id_notes_by_char: dict[str, list[sqlite3.Row]] = {}
     for n in conn.execute("SELECT * FROM relation_notes WHERE book_id=? ORDER BY first_ordinal", (book_id,)):
         if n["a_id"] in chars and n["b_id"] in chars:
             pair(n["a_id"], n["b_id"])["notes"].append(n)
+            if n["kind"] == "identity" and n["a_id"] != n["b_id"]:
+                id_notes_by_char.setdefault(n["a_id"], []).append(n)
+                id_notes_by_char.setdefault(n["b_id"], []).append(n)
+    id_facts_by_char: dict[str, list[sqlite3.Row]] = {}
     for f in conn.execute("SELECT * FROM facts WHERE book_id=? AND retracted_by IS NULL ORDER BY first_revealed_ordinal",
                           (book_id,)):
         about = {x for x in (f["subject"], f["object_ref"]) if x in chars}
@@ -69,6 +75,9 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
         about |= {cid for cid, ns in names.items() if any(n in text for n in ns)}
         for a, b in itertools.combinations(sorted(about), 2):
             pair(a, b)["facts"].append(f)
+        if f["fact_type"] == "objective" and f["subject"] in chars and f["object_ref"] in chars and f["subject"] != f["object_ref"]:
+            id_facts_by_char.setdefault(f["subject"], []).append(f)
+            id_facts_by_char.setdefault(f["object_ref"], []).append(f)
     for t in conn.execute("SELECT * FROM address_terms WHERE book_id=? AND speaker_id!=addressee_id", (book_id,)):
         if t["speaker_id"] in chars and t["addressee_id"] in chars and calls_by(conn, t):
             pair(t["speaker_id"], t["addressee_id"])["address"].append(t)
@@ -92,6 +101,53 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
                             q["via"][(kind, row["id"])] = label
     _group_passages(conn, book_id, chars, members, pairs, pair)
     _pair_passages(conn, book_id, chars, pairs)
+    # Cross-pair identity context: each person's notable identity relations/facts with third parties, so a tentative
+    # early reading note (e.g. "married" because a child called them mom/dad) can be checked against the rest of the book
+    for (a, b), p in pairs.items():
+        note_ctx: list[dict[str, Any]] = []
+        fact_ctx: list[dict[str, Any]] = []
+        seen_rel: dict[tuple[str, str, str], int] = {}
+        seen_third_pairs: set[tuple[str, str]] = set()
+        for person, other_side in ((a, b), (b, a)):
+            for n in id_notes_by_char.get(person, []):
+                other = n["b_id"] if n["a_id"] == person else n["a_id"]
+                if other == other_side:
+                    continue
+                pk = (min(n["a_id"], n["b_id"]), max(n["a_id"], n["b_id"]))
+                rk = (pk[0], pk[1], (n["relation_zh"] or "").strip())
+                role_txt = f"（{n['a_is']}／{n['b_is']}）" if (n["a_is"] or n["b_is"]) else ""
+                entry = {
+                    "at": int(n["first_ordinal"]),
+                    "text": f"{model_name(chars[n['a_id']])} 與 {model_name(chars[n['b_id']])}：{n['relation_zh']}{role_txt}",
+                    "quote": str(n["evidence_quote"] or "")[:80],
+                }
+                if rk in seen_rel:
+                    note_ctx[seen_rel[rk]] = entry  # keep latest mention of evolving/repeated note
+                    continue
+                seen_rel[rk] = len(note_ctx)
+                seen_third_pairs.add(pk)
+                note_ctx.append(entry)
+        for person, other_side in ((a, b), (b, a)):
+            for f in id_facts_by_char.get(person, []):
+                other = f["object_ref"] if f["subject"] == person else f["subject"]
+                if other == other_side:
+                    continue
+                pk = (min(f["subject"], f["object_ref"]), max(f["subject"], f["object_ref"]))
+                if pk in seen_third_pairs:
+                    continue
+                seen_third_pairs.add(pk)
+                fact_ctx.append({
+                    "at": int(f["first_revealed_ordinal"]),
+                    "text": f"{model_name(chars[f['subject']])} {f['predicate']} {f['object']}"[:120],
+                    "quote": str(f["evidence_quote"] or "")[:80],
+                })
+        # Prefer explicit identity relation notes over general facts; keep the most recent ones up to MAX_CONTEXT
+        note_ctx.sort(key=lambda x: -x["at"])
+        fact_ctx.sort(key=lambda x: -x["at"])
+        chosen = (note_ctx + fact_ctx)[:MAX_CONTEXT]
+        if chosen:
+            chosen.sort(key=lambda x: x["at"])
+            p["context"] = chosen
     speaking: dict[str, set[str]] = {}
     for u in conn.execute("SELECT scene_id, speaker_id_nullable sp FROM utterances WHERE book_id=? AND sp IS NOT NULL",
                           (book_id,)):
@@ -264,6 +320,7 @@ def requests(pairs: list[dict[str, Any]], chars: dict[str, sqlite3.Row], *, rech
                                  "text": (f"〔關於群體「{g['via']}」〕" if g["via"] else "") + g["text"]})
             items.append({"pair": pid, "a": cref[p["a"]], "b": cref[p["b"]], "notes": notes, "facts": facts,
                           **({"passages": passages} if passages else {}),
+                          **({"context": p["context"][:MAX_CONTEXT]} if p.get("context") else {}),
                           "address": [{"from": cref[t["speaker_id"]], "to": cref[t["addressee_id"]], "form": t["form_ja"],
                                        "uses": t["uses"]} for t in p["address"][:MAX_EVIDENCE]],
                           "scenes_together": p["together"]})

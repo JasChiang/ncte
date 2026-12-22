@@ -221,3 +221,34 @@ def test_without_a_usable_known_from_a_relation_is_shown_from_its_latest_evidenc
     for bad in (None, "n999"):
         row, seen, stats = _known_from_case(conn, cfg, fixtures, bad)
         assert row["since_ordinal"] == 9 and seen[7] == set() and stats["known_from_missing"] == 1
+
+
+def test_relations_request_includes_third_party_identity_context(conn, cfg, fixtures):
+    """A pair receives key third-party identity notes/facts as non-citable ``context`` for cross-checking."""
+    from ncte.memory import repository as repo
+
+    book, _, _ = run_book(conn, cfg, fixtures["basic"], FakeLLM(responders=RESPONDERS), mode="context")
+    chars_rows = repo.characters(conn, book.id)
+    assert len(chars_rows) >= 3
+    a, b, c = chars_rows[0]["id"], chars_rows[1]["id"], chars_rows[2]["id"]
+    conn.execute("DELETE FROM relation_notes WHERE book_id=?", (book.id,))
+    conn.execute("DELETE FROM facts WHERE book_id=?", (book.id,))
+    for x, y, rel, ord_, q in (
+        (a, b, "夫妻", 5, "仲良く見えた"),
+        (a, b, "戀人", 12, "実は恋人だった"),
+        (a, c, "夫妻", 9, "正妻である"),
+    ):
+        conn.execute(
+            "INSERT INTO relation_notes(book_id, scene_id, a_id, b_id, relation_zh, a_is, b_is, kind, "
+            "evidence_unit_ids_json, evidence_quote, first_ordinal, created_at) "
+            "VALUES (?,?,?,?,?,?,?,'identity','[]',?,?,?)",
+            (book.id, "s_000_01", x, y, rel, "甲", "乙", q, ord_, utcnow()),
+        )
+    pairs, chars = relations.candidate_pairs(conn, book.id)
+    ab_pair = next(p for p in pairs if {p["a"], p["b"]} == {a, b})
+    req, lk = relations.requests([ab_pair], chars)[0]
+    item = req["pairs"][0]
+    assert item.get("context"), "expected third-party identity context"
+    assert any("夫妻" in x["text"] and "正妻" in x["quote"] for x in item["context"])
+    assert all("ref" not in x for x in item["context"])  # context is never citable
+    assert all(lk["_ev"][ref][0] != "note" or lk["_ev"][ref][2] != 9 for ref in lk["_allowed"][item["pair"]])
