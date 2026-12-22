@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ..series import Pos, pos, scope_clause, volumes
+from ..series import Pos, pos, scope_clause, volume_of, volumes
 
 
 def _p(row: Any, vols: dict[str, float], book_col: str, ord_col: str) -> Pos:
@@ -58,6 +58,18 @@ def visible_characters(conn: sqlite3.Connection, book_id: str, upto: int) -> lis
     rows = [r for r in conn.execute(f"SELECT * FROM characters WHERE {where}", ids)
             if _p(r, vols, "book_id", "known_from_ordinal") <= hz]
     return sorted(rows, key=lambda r: _p(r, vols, "book_id", "known_from_ordinal"))
+
+
+def visible_relations(conn: sqlite3.Connection, book_id: str, horizon: int | None) -> list[sqlite3.Row]:
+    """Relations begun by ``horizon`` (None: end of this volume) and not yet replaced, across the series."""
+    hz = pos(conn, book_id, horizon) if horizon is not None else (volume_of(conn, book_id), 1 << 62)
+    vols = volumes(conn)
+    where, ids = scope_clause(conn, book_id)
+    rows = [r for r in conn.execute(f"SELECT * FROM relations WHERE {where}", ids)
+            if _p(r, vols, "book_id", "since_ordinal") <= hz
+            and (r["until_ordinal"] is None or _p(r, vols, "book_id", "until_ordinal") > hz)]
+    return sorted(rows, key=lambda r: (_p(r, vols, "book_id", "since_ordinal"),
+                                       r["book_id"], r["a_id"], r["b_id"], r["relation_zh"]))
 
 
 def visible_props(conn: sqlite3.Connection, book_id: str, horizon: int) -> list[sqlite3.Row]:

@@ -1502,3 +1502,18 @@ open workspace/eval/<timestamp>/report.html
   - 關係整理筆記結構調整（2026-12-22）：
     - `analysis/relations.py`：`candidate_pairs()` 與 `requests()` 新增非可引用的跨對子 `context`（最多 10 筆，優先保留較新的身分筆記、再補客觀事實），將雙方各自與第三者的主要身分關係筆記／客觀事實帶入該對判斷脈絡（不給 `ref`、不進 `allowed`，維持證據隔離）。
     - `prompts/relations/v1.md`：將初讀 `notes` 正名為「初讀暫定筆記」（須對照原文與後文／`context` 重新核實，避免盲信早期視角標籤），並補充 `context` 使用說明。
+  - 跨集關係／印象與全書筆記結構修正（2026-12-22）：
+    - `memory/visibility.py`：新增 `visible_relations()`，跨系列依 `(volume_index, ordinal)` 過濾 `since_ordinal`／`until_ordinal`（`horizon=None` 亦不洩漏未來卷），並以主鍵欄位穩定排序。
+    - `memory/repository.py`：`impressions_of()` 改 `LEFT JOIN books` 依 `(volume_index, since_ordinal, id)` 排序；`impression_at(..., *, book_id=None)` 在指定 `book_id` 時跨集以 `(volume_index, ordinal)` 防劇透（未指定時維持既有單書介面相容）；`pair_relations()` 改委派 `visible_relations()`。
+    - `memory/retrieval.py`、`analysis/proofread.py`：`impression_at()` 補傳 `book_id=book_id`；`memory_context()` 改用 `vis.visible_relations()` 跨集取得關係並對同鍵去重（優先保留確定關係而非推測）。
+    - `analysis/impressions.py`：事實由僅取最早 8 筆改為全書均勻抽樣（`FACTS = 12`，`_spread`），關係改走 `visible_relations(conn, book_id, None)` 排除已取代舊關係並帶入前卷有效關係（去重保留最新、上限 `RELATIONS = 8`）；`main_characters()` 與 `said` 依本集統計，`apply()` 刪除條件改為 `WHERE character_id=? AND book_id=?` 避免後卷覆寫前卷印象。
+    - `analysis/scene.py`：`_relations_so_far()` 改查跨系列已定案關係（`vis.visible_relations(conn, book_id, before - 1)`）、本集 `relation_notes` 同一對象配對只保留最新一筆並跳過與定案重複者，最後改取最新 6 筆（`[-6:]`）而非最早 6 筆。
+    - 測試與驗證：新增 `tests/unit/test_note_structure.py`（4 項跨集／全書抽樣／最新取代測試）；`ruff check src tests`、`mypy src`（108 source files）通過，完整離線 `pytest` 全數通過（`1,082 passed, 2 skipped`）。
+  - 筆記系統其餘 5 項結構性缺口補齊（2026-12-22）：
+    - `analysis/relations.py`、`prompts/relations/v1.md`：
+      - `_pair_passages()` 新增以 `relation_notes` 所在段落為錨點展開前後 ±1 段（`NOTE_PASSAGES = 3`，摘要寬度由 140 放寬至 160），讓以代稱／描寫接續的關鍵說明段落也能進整理視窗。
+      - `requests()` 將 `p["facts"]` 改用 `_spread()` 全書均勻抽樣（保留首尾與中段），避免長篇後段關係轉折被 `[:MAX_EVIDENCE]` 截斷。
+      - `candidate_pairs()` 與 `requests()` 透過 `visible_relations(conn, book_id, -1)` 帶入前卷有效關係：對本集仍有互動的配對附唯讀 `prior_relations`（不憑空重建無互動舊配對），並將前卷 `identity` 關係併入跨對 `context`（標〔前卷〕）。
+    - `memory/retrieval.py`、`translation/orchestrator.py`：新增 `wordplay_for()` 支援跨集防劇透的 `reader_notes` 檢索——本段 `unit_id` 必帶；先前已揭露且詞長 ≥ 2 的筆記若在當前批次重現則附 `earlier_note: True`（省略 `note` 以免重複加註腳，且排除已知角色名／別名避免主角諧音梗洗版）。
+    - `analysis/house_style.py`、`prompts/house_style/v1.md`：多卷系列（偵測到較早卷）時請求帶入 `existing_style`，`apply()` 保留既有 `honorifics`、合併 `voices`（不洗掉前卷角色口癖）與去重合併 `rules`；單書／首卷重跑維持原本覆寫語意。
+    - 測試：擴充 `tests/unit/test_note_structure.py`（共 9 項）。

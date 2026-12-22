@@ -164,7 +164,7 @@ def memory_context(conn: sqlite3.Connection, book_id: str, *, scene: sqlite3.Row
 
         # how this character talks as of this scene (ADR-045, ADR-060: the stretch in force where it begins — a change
         # inside the scene is not given to the lines before it; never the place in the story — no reveals)
-        if imp := impression_at(conn, c["id"], scene["start_ordinal"]):
+        if imp := impression_at(conn, c["id"], scene["start_ordinal"], book_id=book_id):
             card["voice"] = imp["voice"]
             if imp.get("voice_toward"):
                 card["voice_toward"] = imp["voice_toward"]
@@ -179,17 +179,24 @@ def memory_context(conn: sqlite3.Connection, book_id: str, *, scene: sqlite3.Row
         card.update(hints.get(card["character_id"], {}))
     # relations among the people of this scene, as the story has shown them so far (ADR-039): how they talk to each other
     ids = {c["character_id"] for c in present}
-    for r in conn.execute("SELECT * FROM relations WHERE book_id=? AND since_ordinal<=? AND (until_ordinal IS NULL OR "
-                          "until_ordinal>?)", (book_id, horizon, horizon)):  # begun and not yet replaced
+    seen_rel: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
+    card_by_id = {c["character_id"]: c for c in present}
+    for r in vis.visible_relations(conn, book_id, horizon):  # begun and not yet replaced, across the series
         if r["a_id"] in ids and r["b_id"] in ids:
-            sure = {"certainty": "inferred"} if r["certainty"] == "inferred" else {}  # read from the story, not stated
-            for card in present:
-                if card["character_id"] == r["a_id"]:
-                    card.setdefault("relations", []).append({"with": names.get(r["b_id"]), "is": r["a_is"] or r["relation_zh"],
-                                                             **sure})
-                elif card["character_id"] == r["b_id"]:
-                    card.setdefault("relations", []).append({"with": names.get(r["a_id"]), "is": r["b_is"] or r["relation_zh"],
-                                                             **sure})
+            inferred = r["certainty"] == "inferred"  # read from the story, not stated
+            for me, other, role in ((r["a_id"], r["b_id"], r["a_is"]), (r["b_id"], r["a_id"], r["b_is"])):
+                other_name = names.get(other)
+                label = role or r["relation_zh"]
+                key = (me, other_name, label)
+                if key in seen_rel:
+                    if not inferred and "certainty" in seen_rel[key]:
+                        del seen_rel[key]["certainty"]
+                    continue
+                entry: dict[str, Any] = {"with": other_name, "is": label}
+                if inferred:
+                    entry["certainty"] = "inferred"
+                seen_rel[key] = entry
+                card_by_id[me].setdefault("relations", []).append(entry)
     # a fix gets its own paragraphs' lines and actions only: the window around it is there as text (measured on a whole
     # book, the window's lines were 30% of a fix request); who is in the window still gets a card (above)
     batch_ids = {r["id"] for r in batch_rows}
@@ -405,6 +412,53 @@ def _question(x: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
         if (who := names.get(x.get("answer_character_id") or "")):
             out["answer_who"] = who
     return out
+
+
+def wordplay_for(conn: sqlite3.Connection, book_id: str, batch_rows: list[sqlite3.Row], *,
+                 max_earlier: int = 6) -> list[dict[str, Any]]:
+    """Wordplay / reference notes for ``batch_rows``: direct notes on these units first, then earlier series-wide
+    notes (strictly ``pos <= max_batch_pos``, no spoilers) whose term recurs in this batch's text."""
+    if not batch_rows:
+        return []
+    batch_ids = {r["id"] for r in batch_rows}
+    batch_text = match_text(" ".join(r["plain_text"] for r in batch_rows))
+    hz = pos(conn, book_id, max(int(r["ordinal"]) for r in batch_rows))
+    vols = volumes(conn)
+    where, ids = scope_clause(conn, book_id, "n.book_id")
+    c_where, c_ids = scope_clause(conn, book_id)
+    char_names: set[str] = set()
+    for r in conn.execute(f"SELECT canonical_name, aliases_json FROM characters WHERE {c_where}", c_ids):
+        if r["canonical_name"]:
+            char_names.add(str(r["canonical_name"]).strip())
+        for a in json.loads(r["aliases_json"] or "[]"):
+            if a:
+                char_names.add(str(a).strip())
+    rows = conn.execute(
+        f"SELECT n.id, n.unit_id, n.term, n.explanation, n.note_zh, u.book_id, u.ordinal "
+        f"FROM reader_notes n JOIN units u ON u.id=n.unit_id WHERE n.status!='dropped' AND {where} ORDER BY n.id",
+        ids).fetchall()
+    direct: list[dict[str, Any]] = []
+    seen_terms: set[str] = set()
+    earlier_by_term: dict[str, tuple[tuple[float, int, int], sqlite3.Row]] = {}
+    for r in rows:
+        term = (r["term"] or "").strip()
+        if r["unit_id"] in batch_ids:
+            direct.append({"unit_id": r["unit_id"], "term": r["term"], "explanation": r["explanation"],
+                           **({"note": r["note_zh"]} if r["note_zh"] else {})})
+            if term:
+                seen_terms.add(term)
+            continue
+        r_pos = (vols.get(r["book_id"], 1.0), int(r["ordinal"]))
+        if r_pos > hz or len(term) < 2 or term in seen_terms or term in char_names or term not in batch_text:
+            continue
+        key = (r_pos[0], r_pos[1], int(r["id"]))
+        prev = earlier_by_term.get(term)
+        if prev is None or key > prev[0]:
+            earlier_by_term[term] = (key, r)
+    earlier = sorted(earlier_by_term.values(), key=lambda x: x[0])[:max_earlier]
+    for _, r in earlier:
+        direct.append({"term": r["term"], "explanation": r["explanation"], "earlier_note": True})
+    return direct
 
 
 def unit_actions(conn: sqlite3.Connection, book_id: str,

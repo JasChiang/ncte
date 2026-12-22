@@ -22,18 +22,30 @@ from ..memory.repository import (
     qualified_fact,
     relation_guess,
 )
+from ..memory.visibility import visible_relations
 from ..series import SERIES_SCOPE
 
 MAIN = 12
 PER_REQUEST = 4
 LINES = 8
+FACTS = 12
+RELATIONS = 8
+
+
+def _spread[T](items: list[T], k: int) -> list[T]:
+    """At most ``k`` of ``items``, evenly over them (the first and the last included)."""
+    if len(items) <= k:
+        return items
+    if k <= 1:
+        return items[:k]
+    return [items[j * (len(items) - 1) // (k - 1)] for j in range(k)]
 
 
 def main_characters(conn: sqlite3.Connection, book_id: str) -> list[sqlite3.Row]:
     rows = conn.execute(
-        f"SELECT c.*, (SELECT COUNT(*) FROM utterances u WHERE u.speaker_id_nullable=c.id) AS n FROM characters c "
-        f"WHERE c.{SERIES_SCOPE} ORDER BY c.is_narrator DESC, n DESC", (book_id,)).fetchall()
-    return [r for r in rows if r["n"] >= 3 or r["is_narrator"]][:MAIN]
+        f"SELECT c.*, (SELECT COUNT(*) FROM utterances u WHERE u.speaker_id_nullable=c.id AND u.book_id=?) AS n "
+        f"FROM characters c WHERE c.{SERIES_SCOPE} ORDER BY c.is_narrator DESC, n DESC", (book_id, book_id)).fetchall()
+    return [r for r in rows if r["n"] >= 3 or (r["is_narrator"] and r["book_id"] == book_id)][:MAIN]
 
 
 def requests(conn: sqlite3.Connection, book_id: str, only: set[str] | None = None
@@ -48,17 +60,19 @@ def requests(conn: sqlite3.Connection, book_id: str, only: set[str] | None = Non
         ev: dict[str, tuple[str, int]] = {}
         for k, c in enumerate(group, 1):
             said = conn.execute("SELECT x.quote_text, x.status, u.ordinal FROM utterances x JOIN units u ON u.id=x.unit_id WHERE "
-                                "x.speaker_id_nullable=? ORDER BY u.ordinal", (c["id"],)).fetchall()
-            spread = said if len(said) <= LINES else [said[j * (len(said) - 1) // (LINES - 1)] for j in range(LINES)]
+                                "x.speaker_id_nullable=? AND x.book_id=? ORDER BY u.ordinal", (c["id"], book_id)).fetchall()
+            spread = _spread(said, LINES)
             lines = []
             for s in spread:
                 r = f"l{len(ev) + 1}"
                 ev[r] = ("line", s["ordinal"])
                 lines.append({"ref": r, "at": s["ordinal"], "text": match_text(s["quote_text"])[:120],
                               **({"guess": True} if s["status"] == "inferred" else {})})  # a line read as his, not stated
+            all_facts = conn.execute(
+                "SELECT * FROM facts WHERE book_id=? AND (subject=? OR object_ref=?) AND retracted_by IS NULL "
+                "ORDER BY first_revealed_ordinal, id", (book_id, c["id"], c["id"])).fetchall()
             facts = []
-            for f in conn.execute("SELECT * FROM facts WHERE book_id=? AND (subject=? OR object_ref=?) AND retracted_by IS "
-                                  "NULL ORDER BY first_revealed_ordinal LIMIT 8", (book_id, c["id"], c["id"])):
+            for f in _spread(all_facts, FACTS):
                 r = f"f{len(ev) + 1}"
                 ev[r] = ("fact", f["first_revealed_ordinal"])
                 # a fact where this person is only the object says whose it is: 「凱爾：向諾艾兒自稱出身於山村」
@@ -69,10 +83,14 @@ def requests(conn: sqlite3.Connection, book_id: str, only: set[str] | None = Non
             calls = [f"→{names.get(a['addressee_id'], '?')}：{a['form_ja']}" for a in conn.execute(
                 "SELECT * FROM address_terms WHERE book_id=? AND speaker_id=? ORDER BY uses DESC", (book_id, c["id"]))
                 if calls_by(conn, a)][:6]
-            rels = [f"{r['a_is'] if r['a_id'] == c['id'] else r['b_is']}（對{names.get(r['b_id'] if r['a_id'] == c['id'] else r['a_id'], '?')}）"
-                    f"{relation_guess(r)}"
-                    for r in conn.execute("SELECT * FROM relations WHERE book_id=? AND (a_id=? OR b_id=?) LIMIT 6",
-                                          (book_id, c["id"], c["id"]))]
+            rel_lines = [
+                f"{r['a_is'] if r['a_id'] == c['id'] else r['b_is']}"
+                f"（對{names.get(r['b_id'] if r['a_id'] == c['id'] else r['a_id'], '?')}）{relation_guess(r)}"
+                for r in visible_relations(conn, book_id, None)
+                if r["a_id"] == c["id"] or r["b_id"] == c["id"]
+            ]
+            # deduplicate keeping latest, cap at RELATIONS
+            rels = list(reversed(list(dict.fromkeys(reversed(rel_lines)))))[-RELATIONS:]
             items.append({"ref": f"c{k}", "name": names[c["id"]], "narrator": bool(c["is_narrator"]),
                           **{k2: v for k2, v in character_basics(conn, c["id"]).items() if k2 != "narrator"}, "lines": lines,
                           "facts": facts, "calls_others": calls, "relations": rels})
@@ -97,7 +115,7 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[Impression
                     continue
                 got.setdefault(cid, []).append((imp, cited))
             for cid in asked & set(got):
-                conn.execute("DELETE FROM character_impressions WHERE character_id=?", (cid,))
+                conn.execute("DELETE FROM character_impressions WHERE character_id=? AND book_id=?", (cid, book_id))
                 for imp, cited in got[cid]:
                     at = [lk["_ev"][x][1] for x in cited]
                     since = lk["_ev"][imp.since][1] if imp.since in lk["_ev"] else min(at)

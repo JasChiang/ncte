@@ -750,22 +750,53 @@ def speaker_changed_addressees(conn: sqlite3.Connection, utterance_id: str, spea
 
 def impressions_of(conn: sqlite3.Connection, character_id: str) -> list[sqlite3.Row]:
     """A character's impression stretches, in story order (ADR-060)."""
-    return conn.execute("SELECT * FROM character_impressions WHERE character_id=? ORDER BY since_ordinal, id",
-                        (character_id,)).fetchall()
+    return conn.execute(
+        "SELECT ci.* FROM character_impressions ci LEFT JOIN books b ON b.id=ci.book_id "
+        "WHERE ci.character_id=? ORDER BY coalesce(b.volume_index, 1.0), ci.since_ordinal, ci.id",
+        (character_id,)).fetchall()
 
 
-def impression_at(conn: sqlite3.Connection, character_id: str, upto: int | None) -> dict[str, Any] | None:
+def impression_at(conn: sqlite3.Connection, character_id: str, upto: int | None, *,
+                  book_id: str | None = None) -> dict[str, Any] | None:
     """The impression in force at ``upto`` (None: after the book): the latest stretch of the story's present begun by
     then — or the earliest, as the way of speaking to start from, before any has begun. Personality and role only once
     the evidence they rest on is reached (what they say may come later in the story). A stretch about another time is
-    given with that time, once begun."""
+    given with that time, once begun. When ``book_id`` is given, compares ``(volume_index, ordinal)`` across the
+    series and never leaks stretches from later volumes."""
     rows = impressions_of(conn, character_id)
     if not rows:
         return None
+    if book_id is not None:
+        from ..series import pos, scope_ids, volume_of, volumes
+
+        allowed = set(scope_ids(conn, book_id))
+        vols = volumes(conn)
+        cur_vol = volume_of(conn, book_id)
+        hz = pos(conn, book_id, upto) if upto is not None else (cur_vol, 1 << 62)
+
+        def at(row: sqlite3.Row, col: str) -> tuple[float, int]:
+            return (vols.get(row["book_id"], 1.0), int(row[col]))
+
+        rows = [r for r in rows if r["book_id"] in allowed and vols.get(r["book_id"], 1.0) <= cur_vol]
+        if not rows:
+            return None
+        now = [r for r in rows if not r["period"]]
+        begun = [r for r in now if upto is None or at(r, "since_ordinal") <= hz]
+        r = begun[-1] if begun else (now[0] if now else rows[0])
+        out: dict[str, Any] = {"voice": r["voice"]}
+        if upto is None or at(r, "revealed_ordinal") <= hz:
+            out.update(personality=r["personality"], role=r["role"])
+        if r["voice_toward"] and (
+                upto is None or (vols.get(r["book_id"], 1.0), int(r["toward_revealed_ordinal"] or 0)) <= hz):
+            out["voice_toward"] = r["voice_toward"]  # ADR-084: once its first evidence is reached
+        other = [x for x in rows if x["period"] and (upto is None or at(x, "since_ordinal") <= hz)]
+        if other:
+            out["other_times"] = [f"〔{x['period']}〕{x['voice']}" for x in other]
+        return out
     now = [r for r in rows if not r["period"]]
     begun = [r for r in now if upto is None or r["since_ordinal"] <= upto]
     r = begun[-1] if begun else (now[0] if now else rows[0])
-    out: dict[str, Any] = {"voice": r["voice"]}
+    out = {"voice": r["voice"]}
     if upto is None or r["revealed_ordinal"] <= upto:
         out.update(personality=r["personality"], role=r["role"])
     if r["voice_toward"] and (upto is None or (r["toward_revealed_ordinal"] or 0) <= upto):
@@ -780,11 +811,12 @@ def pair_relations(conn: sqlite3.Connection, book_id: str, a: str, b: str, names
                    at: int | None = None) -> list[str]:
     """How two people are related, as read (「席爾法德是艾恩的祖父」), for tasks that render how one addresses the other.
     ``at``: as of that paragraph (begun by then and not yet replaced); None: the relations in force now."""
+    from .visibility import visible_relations
+
     out = []
-    when = ("AND until_ordinal IS NULL", ()) if at is None else (
-        "AND since_ordinal<=? AND (until_ordinal IS NULL OR until_ordinal>?)", (at, at))
-    for r in conn.execute("SELECT * FROM relations WHERE book_id=? AND ((a_id=? AND b_id=?) OR (a_id=? AND b_id=?)) "
-                          f"{when[0]}", (book_id, a, b, b, a, *when[1])):
+    for r in visible_relations(conn, book_id, at):
+        if not ((r["a_id"] == a and r["b_id"] == b) or (r["a_id"] == b and r["b_id"] == a)):
+            continue
         for x, y, role in ((r["a_id"], r["b_id"], r["a_is"]), (r["b_id"], r["a_id"], r["b_is"])):
             if role:
                 out.append(f"{names.get(x, '?')}是{names.get(y, '?')}的{role}{relation_guess(r)}")

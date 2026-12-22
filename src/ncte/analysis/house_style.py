@@ -24,7 +24,14 @@ from ..memory.repository import (
     model_name,  # someone of another time: with the model's reading (ADR-103)
 )
 from ..memory.style import SeriesStyle, load_style, save_style
+from ..series import scope_ids, volume_of, volumes
 from .impressions import main_characters
+
+
+def _has_earlier_volume(conn: sqlite3.Connection, book_id: str) -> bool:
+    cur_vol = volume_of(conn, book_id)
+    vols = volumes(conn)
+    return any(bid != book_id and vols.get(bid, 1.0) < cur_vol for bid in scope_ids(conn, book_id))
 
 LINES = 12  # spread through the book
 MAX_RULES = 10  # house rules kept; each main honorific type may take one (ADR-074)
@@ -122,6 +129,9 @@ def request(conn: sqlite3.Connection, book_id: str) -> tuple[dict[str, Any], dic
     names = [f"{g['source_term']}→{g['target_term']}" for g in conn.execute(
         "SELECT source_term, target_term FROM glossary WHERE book_id=? ORDER BY verified DESC, id LIMIT 80", (book_id,))]
     req: dict[str, Any] = {"task": "house_style", "characters": items, "address_forms": forms}
+    existing = load_style(conn, book_id)
+    if _has_earlier_volume(conn, book_id) and not existing.is_default():
+        req["existing_style"] = {"honorifics": existing.honorifics, "rules": existing.rules, "voices": existing.voices}
     if names:
         req["names"] = names
     # what reading found at one paragraph (a style borrowed from a classic, a reference): a device the book uses
@@ -148,8 +158,18 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
             continue
         line = f"「{habit}」譯作「{h.render_zh.strip()}」" + (f"（{h.note.strip()}）" if h.note.strip() else "")
         voices[names[cid]] = (voices.get(names[cid], "") + "；" + line).lstrip("；")
-    new = SeriesStyle(honorifics=parsed.honorifics, honorifics_reason=parsed.honorifics_reason.strip()[:300], rules=[r.strip() for r in parsed.rules if r.strip()][:MAX_RULES],
-                      voices=voices, notes=style.notes, auto=True)
+    if _has_earlier_volume(conn, book_id) and style.auto and not style.is_default():
+        honorifics = style.honorifics
+        reason = style.honorifics_reason or parsed.honorifics_reason.strip()[:300]
+        merged_voices = {**style.voices, **voices}
+        merged_rules = list(dict.fromkeys([*style.rules, *[r.strip() for r in parsed.rules if r.strip()]]))[:MAX_RULES]
+    else:
+        honorifics = parsed.honorifics
+        reason = parsed.honorifics_reason.strip()[:300]
+        merged_voices = voices
+        merged_rules = [r.strip() for r in parsed.rules if r.strip()][:MAX_RULES]
+    new = SeriesStyle(honorifics=honorifics, honorifics_reason=reason, rules=merged_rules,
+                      voices=merged_voices, notes=style.notes, auto=True)
     save_style(conn, book_id, new)
     return {"habits": len(parsed.habits), "rules": len(new.rules)}
 

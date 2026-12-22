@@ -26,12 +26,15 @@ from ..memory.repository import (
     model_name,  # someone of another time: with the model's reading (ADR-103)
     qualified_fact,
 )
-from ..series import SERIES_SCOPE
+from ..memory.visibility import visible_relations
+from ..series import SERIES_SCOPE, volume_of, volumes
+from .terms import _spread
 
 MAX_PAIRS = 40
 PAIRS_PER_REQUEST = 8
 MAX_EVIDENCE = 10  # per kind and pair
 MAX_PASSAGES = 3  # source paragraphs naming a member's group together with the other person
+NOTE_PASSAGES = 3  # source paragraphs anchored on relation_notes (±1 neighbor)
 PAIR_PASSAGES = 6  # source passages where the two appear together (talked about or named together first)
 MAX_CONTEXT = 10  # third-party identity relations/facts shown as cross-check context (no ref, not citable)
 
@@ -58,7 +61,7 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
     def pair(a: str, b: str) -> dict[str, Any]:
         k = (a, b) if a < b else (b, a)
         return pairs.setdefault(k, {"a": k[0], "b": k[1], "notes": [], "facts": [], "address": [], "together": 0, "via": {},
-                                    "passages": [], "context": []})
+                                    "passages": [], "context": [], "prior_relations": []})
 
     id_notes_by_char: dict[str, list[sqlite3.Row]] = {}
     for n in conn.execute("SELECT * FROM relation_notes WHERE book_id=? ORDER BY first_ordinal", (book_id,)):
@@ -101,12 +104,33 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
                             q["via"][(kind, row["id"])] = label
     _group_passages(conn, book_id, chars, members, pairs, pair)
     _pair_passages(conn, book_id, chars, pairs)
+    # Cross-volume active relations from earlier volumes: read-only reference for pairs active in this book,
+    # and third-party identity context across pairs (never creates new pairs solely from earlier volumes)
+    cur_vol = volume_of(conn, book_id)
+    vols = volumes(conn)
+    prior_by_pair: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    prior_id_by_char: dict[str, list[sqlite3.Row]] = {}
+    for r in visible_relations(conn, book_id, -1):
+        if vols.get(r["book_id"], 1.0) >= cur_vol:
+            continue
+        if r["a_id"] not in chars or r["b_id"] not in chars or r["a_id"] == r["b_id"]:
+            continue
+        pk = (r["a_id"], r["b_id"]) if r["a_id"] < r["b_id"] else (r["b_id"], r["a_id"])
+        prior_by_pair.setdefault(pk, []).append(r)
+        if r["kind"] == "identity":
+            prior_id_by_char.setdefault(r["a_id"], []).append(r)
+            prior_id_by_char.setdefault(r["b_id"], []).append(r)
+    for k, p in pairs.items():
+        if k in prior_by_pair:
+            p["prior_relations"] = prior_by_pair[k]
     # Cross-pair identity context: each person's notable identity relations/facts with third parties, so a tentative
     # early reading note (e.g. "married" because a child called them mom/dad) can be checked against the rest of the book
     for (a, b), p in pairs.items():
         note_ctx: list[dict[str, Any]] = []
+        prior_ctx: list[dict[str, Any]] = []
         fact_ctx: list[dict[str, Any]] = []
         seen_rel: dict[tuple[str, str, str], int] = {}
+        seen_prior_rel: set[tuple[str, str, str]] = set()
         seen_third_pairs: set[tuple[str, str]] = set()
         for person, other_side in ((a, b), (b, a)):
             for n in id_notes_by_char.get(person, []):
@@ -128,6 +152,23 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
                 seen_third_pairs.add(pk)
                 note_ctx.append(entry)
         for person, other_side in ((a, b), (b, a)):
+            for r in prior_id_by_char.get(person, []):
+                other = r["b_id"] if r["a_id"] == person else r["a_id"]
+                if other == other_side:
+                    continue
+                pk = (min(r["a_id"], r["b_id"]), max(r["a_id"], r["b_id"]))
+                rk = (pk[0], pk[1], (r["relation_zh"] or "").strip())
+                if rk in seen_rel or rk in seen_prior_rel:
+                    continue
+                seen_prior_rel.add(rk)
+                seen_third_pairs.add(pk)
+                role_txt = f"（{r['a_is']}／{r['b_is']}）" if (r["a_is"] or r["b_is"]) else ""
+                prior_ctx.append({
+                    "at": 0,
+                    "text": f"〔前卷〕{model_name(chars[r['a_id']])} 與 {model_name(chars[r['b_id']])}：{r['relation_zh']}{role_txt}",
+                    "quote": "",
+                })
+        for person, other_side in ((a, b), (b, a)):
             for f in id_facts_by_char.get(person, []):
                 other = f["object_ref"] if f["subject"] == person else f["subject"]
                 if other == other_side:
@@ -141,10 +182,10 @@ def candidate_pairs(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[s
                     "text": f"{model_name(chars[f['subject']])} {f['predicate']} {f['object']}"[:120],
                     "quote": str(f["evidence_quote"] or "")[:80],
                 })
-        # Prefer explicit identity relation notes over general facts; keep the most recent ones up to MAX_CONTEXT
+        # Prefer explicit current-book identity notes, then prior-volume identity relations, then general facts
         note_ctx.sort(key=lambda x: -x["at"])
         fact_ctx.sort(key=lambda x: -x["at"])
-        chosen = (note_ctx + fact_ctx)[:MAX_CONTEXT]
+        chosen = (note_ctx + prior_ctx + fact_ctx)[:MAX_CONTEXT]
         if chosen:
             chosen.sort(key=lambda x: x["at"])
             p["context"] = chosen
@@ -248,7 +289,7 @@ def _pair_passages(conn: sqlite3.Connection, book_id: str, chars: dict[str, sqli
     def label(i: int) -> str:
         who = speakers.get(rows[i]["id"], set())
         name = model_name(chars[next(iter(who))]) if len(who) == 1 else ""
-        return (f"{name}：" if name else "") + _around(text[i], forms, 140)
+        return (f"{name}：" if name else "") + _around(text[i], forms, 160)
 
     def spread(idx: list[int]) -> list[int]:  # first, last, second, second last …: the whole book, not one end
         out, lo, hi = [], 0, len(idx) - 1
@@ -259,11 +300,36 @@ def _pair_passages(conn: sqlite3.Connection, book_id: str, chars: dict[str, sqli
             lo, hi = lo + 1, hi - 1
         return out
 
-    for k, got in hits.items():
+    row_by_unit = {r["id"]: i for i, r in enumerate(rows)}
+    row_by_ord = {r["ordinal"]: i for i, r in enumerate(rows)}
+    for k, p in pairs.items():
+        # Expand ±1 paragraphs around relation_notes anchors so pronoun/description continuations are visible
+        note_anchors: list[int] = []
+        for n in _distinct(p.get("notes", [])):
+            idx: int | None = None
+            try:
+                ev_ids = json.loads(n["evidence_unit_ids_json"] or "[]")
+            except (TypeError, ValueError):
+                ev_ids = []
+            for uid in ev_ids:
+                if uid in row_by_unit:
+                    idx = row_by_unit[uid]
+                    break
+            if idx is None:
+                idx = row_by_ord.get(n["first_ordinal"])
+            if idx is not None and not any(abs(idx - j) <= 2 for j in note_anchors):
+                note_anchors.append(idx)
+        chosen: list[int] = spread(sorted(note_anchors))[:NOTE_PASSAGES]
+        got = hits.get(k, {})
         order = spread(sorted(i for i, s in got.items() if s == 2)) + spread(sorted(i for i, s in got.items() if s == 1))
-        for i in sorted(order[:PAIR_PASSAGES]):
+        for i in order:
+            if len(chosen) >= PAIR_PASSAGES:
+                break
+            if not any(abs(i - j) <= 2 for j in chosen):
+                chosen.append(i)
+        for i in sorted(chosen):
             snippet = " / ".join(label(j) for j in range(max(0, i - 1), min(len(rows), i + 2)))
-            pairs[k]["passages"].append({"id": rows[i]["id"], "at": rows[i]["ordinal"], "text": snippet, "via": None})
+            p["passages"].append({"id": rows[i]["id"], "at": rows[i]["ordinal"], "text": snippet, "via": None})
 
 
 def _around(t: str, forms: dict[str, list[str]], n: int) -> str:
@@ -301,7 +367,8 @@ def requests(pairs: list[dict[str, Any]], chars: dict[str, sqlite3.Row], *, rech
                 notes.append({"ref": r, "at": n["first_ordinal"], "text": (f"〔關於群體「{via}」〕" if via else "")
                               + f"{who_a} 是 {cref.get(n['b_id']) or _label(chars, n['b_id'])} 的{n['a_is'] or ''}"
                               f"（{n['relation_zh']}，{n['kind']}）", "quote": n["evidence_quote"]})
-            for f in p["facts"][:MAX_EVIDENCE]:
+            sorted_facts = sorted(p["facts"], key=lambda f: (int(f["first_revealed_ordinal"]), str(f["id"])))
+            for f in _spread(sorted_facts, MAX_EVIDENCE):
                 r = f"f{len(ev) + 1}"
                 ev[r] = ("fact", f["id"], f["first_revealed_ordinal"])
                 allowed[pid].add(r)
@@ -318,9 +385,15 @@ def requests(pairs: list[dict[str, Any]], chars: dict[str, sqlite3.Row], *, rech
                 allowed[pid].add(r)
                 passages.append({"ref": r, "at": g["at"],
                                  "text": (f"〔關於群體「{g['via']}」〕" if g["via"] else "") + g["text"]})
+            prior_lines = list(dict.fromkeys(
+                f"{cref[r['a_id']]} 是 {cref[r['b_id']]} 的{r['a_is'] or ''}（{r['relation_zh']}，{r['kind']}）"
+                for r in p.get("prior_relations", [])
+                if r["a_id"] in cref and r["b_id"] in cref
+            ))
             items.append({"pair": pid, "a": cref[p["a"]], "b": cref[p["b"]], "notes": notes, "facts": facts,
                           **({"passages": passages} if passages else {}),
                           **({"context": p["context"][:MAX_CONTEXT]} if p.get("context") else {}),
+                          **({"prior_relations": prior_lines} if prior_lines else {}),
                           "address": [{"from": cref[t["speaker_id"]], "to": cref[t["addressee_id"]], "form": t["form_ja"],
                                        "uses": t["uses"]} for t in p["address"][:MAX_EVIDENCE]],
                           "scenes_together": p["together"]})

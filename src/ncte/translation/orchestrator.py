@@ -602,13 +602,10 @@ class Orchestrator:
                 style = style_payload(load_style(self.conn, self.book.id), text)
                 if style:
                     ctx["style"] = style
-                ids = [r["id"] for r in batch.rows]
-                found = self.conn.execute(
-                    f"SELECT unit_id, term, explanation, note_zh FROM reader_notes WHERE status!='dropped' AND unit_id IN "
-                    f"({','.join('?' * len(ids))}) ORDER BY id", ids).fetchall()
-                if found:  # ADR-026: wordplay / references found while reading this very unit
-                    ctx["wordplay"] = [{"unit_id": f["unit_id"], "term": f["term"], "explanation": f["explanation"],
-                                        **({"note": f["note_zh"]} if f["note_zh"] else {})} for f in found]
+                from ..memory.retrieval import wordplay_for
+
+                if found := wordplay_for(self.conn, self.book.id, batch.rows):  # ADR-026: direct + recurring series notes
+                    ctx["wordplay"] = found
                 if repeats := repeated_earlier(self.conn, self.book.id, batch.rows):
                     ctx["repeats"] = repeats
             return ctx
