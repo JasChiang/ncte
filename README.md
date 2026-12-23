@@ -295,6 +295,8 @@ flowchart LR
 
 如果要用，在網頁設定裡打開。
 
+**用 Antigravity 翻譯、選「Claude Opus」交叉校稿時（ADR-126）**：對照校稿分成兩個模型做。`agy` 先單獨讀中文，Claude 再拿讀到的內容對照原文找錯；修改與驗收仍由 `agy` 做。其他模型的交叉校稿還沒有量過這種做法，照原本的方式一步校完。
+
 ### 每本書用了多少額度
 Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗（5 小時、每週）已經用到幾 %。書的總覽頁（和 `ncte report --book …`）顯示兩項：這本書從第一個請求到最後一個請求用掉了幾 %，以及 token 數。
 
@@ -310,7 +312,7 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
   ```
   本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以：
   - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。每個 `agy` 工作對話都在空的暫存資料夾裡執行，只能領題、交卷和讀題目檔，不能執行指令、寫檔、上網或讀 `.env`。
-  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only] [--cross-proofread codex/gpt-6.1-sol]`（最後一項讓 Codex 用另一家的模型再校一輪，會用到 ChatGPT 方案的額度；網頁在「設定 → 交叉校稿」選），或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
+  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only] [--cross-proofread claude/opus]`（最後一項讓另一家的模型做對照校稿，也可以寫 `codex/gpt-6.1-sol`；會用到那個方案的額度；網頁在「設定 → 交叉校稿」選），或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
 - **Claude Code／Codex**：
   - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
   - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
@@ -608,7 +610,7 @@ ncte glossary define ./samples/book.epub 詞 "意思"     # 自己寫某個術�
 1. 模型只看中文，寫下讀起來是誰、對誰、做了什麼，以及讀到哪裡會停下來。
 2. 另一個工作對話拿這份紀錄和原文比對。對不起來的地方就是讀者會讀錯的地方，交回翻譯修正，再對照原文驗收。用詞不順的小問題也一起修（ADR-125）。
 
-模型同時看到日文與中文時，會替中文補上它沒寫的主詞，所以看不出讀者會接錯人。每一段都開新的工作對話，因為同一個對話接著做好幾段會越看越粗。這樣比較慢：一千段大約 15 分鐘（同時 5 個對話）。其他連線方式沒有量過，維持一步。要自己開關，設 `context.proofread_chinese_first: true／false`。交叉校稿的那一輪不分兩步。
+模型同時看到日文與中文時，會替中文補上它沒寫的主詞，所以看不出讀者會接錯人。每一段都開新的工作對話，因為同一個對話接著做好幾段會越看越粗。這樣比較慢：一千段大約 15 分鐘（同時 5 個對話）。其他連線方式沒有量過，維持一步。要自己開關，設 `context.proofread_chinese_first: true／false`。交叉校稿的那一輪，只有選 Claude 時分兩步（ADR-126）。
 
 **自動審稿**：由設定 `review.automatic_review: off | flagged_only | all` 控制。預設只審被程式 QA 或說話者衝突標記的單元，最多一輪。審稿看前後各 5 段，以及每句的說話者。
 

@@ -39,7 +39,8 @@ translate (context, read first — default; translation/context_pipeline.Context
      → program checks (second person 你／妳, narration 我, narrator's self form…) → confirm (the rule flags and the
        translator's own doubts, asked again with the lines around) → review of flagged units
   6. proofread: every paragraph against its source, 2 passes on the Claude plan and Codex, else 1 (ADR-051, ADR-066);
-     agy: the Chinese read on its own first (chinese_read), then that reading against the source (ADR-124)
+     agy: the Chinese read on its own first (chinese_read), then that reading against the source (ADR-124);
+     with cross-proofreading on Claude, agy reads the Chinese and Claude compares (ADR-126)
   7. reader pass: Chinese only, what a reader cannot follow goes back to the translator (ADR-038)
   8. table of contents and book title (run_meta)
 

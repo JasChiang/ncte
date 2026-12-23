@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from ncte.config import Config, proofread_chinese_first
+from ncte.config import Config, proofread_chinese_first, reasoning_setting
 from ncte.errors import ModelOutputError
 from ncte.llm.fake import FakeLLM
 
@@ -188,11 +188,28 @@ def test_a_stopped_run_does_not_read_again_what_it_has(conn, small, fixtures, ki
     assert _job(conn, rid)[0] == "succeeded"
 
 
-def test_a_pass_on_another_companys_model_reads_as_before(conn, small, fixtures):
-    small.review.cross_proofread_model = "fake/model"
+@pytest.mark.parametrize(("cross", "compares"), [("claude/opus", True), ("codex/gpt-6.1-sol", False)])
+def test_a_pass_on_another_companys_model_compares_only_where_measured(conn, small, fixtures, cross, compares):
+    """ADR-126: the run's model reads the Chinese and mends, Claude compares; another source reads as before."""
+    small.review.cross_proofread_model = cross
     b = Book()
-    run_book(conn, small, fixtures["basic"], b.client(), mode="context")
-    assert b.of("compare") and not b.of("read") and not any("chinese_read" in p for p in b.of("compare"))
+    client = b.client()
+    client.models = [*client.models, cross]
+    asked: dict[str, set[tuple[str, str | None]]] = {}
+    real = client.complete
+
+    def complete(req: Any) -> Any:
+        asked.setdefault(req.stage, set()).add((req.model, (req.extra.get("reasoning") or {}).get("effort")))
+        return real(req)
+
+    client.complete = complete  # type: ignore[method-assign]
+    _, rid, _ = run_book(conn, small, fixtures["basic"], client, mode="context")
+    assert _job(conn, rid)[0] == "succeeded" and "proofread" not in asked
+    assert {m for m, _ in asked["proofread:cross"]} == {cross}
+    assert bool(b.of("read")) is compares and all(("chinese_read" in p) is compares for p in b.of("compare"))
+    if compares:
+        assert cross not in {m for m, _ in asked["chinese_read"]}
+        assert reasoning_setting(small, "proofread:cross") == "medium" != reasoning_setting(small, "proofread")
 
 
 def test_it_is_on_only_for_agy_unless_chosen(tmp_path):

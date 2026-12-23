@@ -1404,10 +1404,13 @@ class ContextOrchestrator(Orchestrator):
         return parts, befores, afters
 
     def _chinese_first(self) -> bool:
-        """Whether this pass reads the Chinese on its own first (ADR-124); a pass on another company's model does not."""
-        from ..config import CROSS_PROOFREAD, proofread_chinese_first
+        """Whether this pass reads the Chinese on its own first (ADR-124); a pass on another company's model only where
+        that model was measured (ADR-126)."""
+        from ..config import CROSS_PROOFREAD, cross_compares, proofread_chinese_first
 
-        return proofread_chinese_first(self.cfg) and getattr(self, "_proofread_stage", "") != CROSS_PROOFREAD
+        if getattr(self, "_proofread_stage", "") == CROSS_PROOFREAD:
+            return cross_compares(self.cfg)
+        return proofread_chinese_first(self.cfg)
 
     def _stretch_units(self) -> int:
         c = self.cfg.context

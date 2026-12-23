@@ -7,7 +7,14 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..config import Config, proofread_chinese_first, proofread_passes, reasoning_param, reasoning_setting
+from ..config import (
+    Config,
+    cross_compares,
+    proofread_chinese_first,
+    proofread_passes,
+    reasoning_param,
+    reasoning_setting,
+)
 from ..epub.units import match_text
 from ..library import Book
 from ..llm.base import LLMClient
@@ -221,8 +228,10 @@ def _full_estimate(cfg: Config, opts: RunOptions, conns: list[sqlite3.Connection
             want["scene_windows"] = chars
         if cfg.context.proofread:
             want["proofread"] = chars * proofread_passes(cfg)  # each pass reads the book again (ADR-066)
-            if proofread_chinese_first(cfg):
-                want["chinese_read"] = want["proofread"]
+            # a pass on another company's model that was not measured comparing reads as before (ADR-126)
+            alone = proofread_passes(cfg) - bool(cfg.review.cross_proofread_model and not cross_compares(cfg))
+            if proofread_chinese_first(cfg) and alone:
+                want["chinese_read"] = chars * alone
         if cfg.context.reader_pass:
             want["reader"] = chars
         for st in PER_RUN_STAGES:
@@ -247,7 +256,7 @@ def _full_estimate(cfg: Config, opts: RunOptions, conns: list[sqlite3.Connection
         else:
             share = SAMPLE_SHARE.get(f"{st}:{effort.get(st)}", SAMPLE_SHARE.get(st, 0.0))
             if st in ("proofread", "chinese_read"):  # a share of one pass (ADR-066)
-                share *= proofread_passes(cfg)
+                share *= n / max(1, chars)
             stages[st] = {"usd": round(base_lo * share, 4), "high_usd": round(base_hi * share * UNCALIBRATED_HIGH, 4),
                           "from": "sample share"}
     if base_lo == cost_low and not all(st in rates for st in core if st in want):

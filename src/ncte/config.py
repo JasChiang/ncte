@@ -163,7 +163,8 @@ class ContextConfig(_Strict):
     # ADR-124: the Chinese is first read on its own, by a request that never sees the source, and that reading is then
     # compared with the source: a model that sees both supplies what the Chinese leaves out and misses what a reader
     # would take wrongly. Two requests per ``proofread_compare_units`` paragraphs. None: where it was measured (agy:
-    # ``proofread_chinese_first``); a pass on another company's model (``cross_proofread_model``) reads as before
+    # ``proofread_chinese_first``); a pass on another company's model (``cross_proofread_model``) only on Claude
+    # (``cross_compares``, ADR-126), the others read as before
     proofread_chinese_first: bool | None = None
     proofread_compare_units: int = Field(16, ge=1)
     read_first: bool = True  # ADR-023: analyse + remember every scene first, then name, then translate
@@ -519,12 +520,25 @@ def proofread_chinese_first(cfg: Config) -> bool:
     return v if v is not None else cfg.openrouter.provider == "agy_agent"
 
 
+CROSS_PROOFREAD = "proofread:cross"  # the step name of a proofreading pass on another company's model (ADR-082)
+CROSS_COMPARES = ("claude/",)  # the sources measured comparing beside the Chinese reading (ADR-126)
+
+
+def cross_compares(cfg: Config) -> bool:
+    """Whether the pass on another company's model gets the Chinese read on its own first, by the run's model, and
+    compares that with the source (ADR-126): where the run reads so (ADR-124) and that model was measured doing it. It
+    asks for 16 paragraphs at a time, four times the requests of a pass that reads as before."""
+    return proofread_chinese_first(cfg) and (cfg.review.cross_proofread_model or "").startswith(CROSS_COMPARES)
+
+
 READS_LIKE_ANALYSIS = ("scene_read", "speaker_lookback")  # steps that take scene_analyze's model and effort
 
 
 def reasoning_setting(cfg: Config, stage: str) -> str | None:
     """The reasoning setting a step's requests use: its own (``stage_reasoning``) or the run's (``reasoning_effort``).
     None = send nothing (the model's default)."""
+    if stage == CROSS_PROOFREAD and cross_compares(cfg):  # as measured, and the plan's use with it (ADR-126)
+        return cfg.openrouter.stage_reasoning.get(CROSS_PROOFREAD, "medium")
     stage = stage.split(":")[0]
     if stage in READS_LIKE_ANALYSIS and stage not in cfg.openrouter.stage_reasoning:
         stage = "scene_analyze"  # the one-request read (ADR-065) and the look back (ADR-104) think like the analysis
@@ -533,9 +547,6 @@ def reasoning_setting(cfg: Config, stage: str) -> str | None:
 
 
 JUDGING_STAGES = ("fix_check", "review", "proofread", "reader", "confirm", "verify")
-
-
-CROSS_PROOFREAD = "proofread:cross"  # the step name of a proofreading pass on another company's model (ADR-082)
 
 
 def stage_model(cfg: Config, stage: str, default: str) -> str:

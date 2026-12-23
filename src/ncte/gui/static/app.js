@@ -157,7 +157,7 @@ async function settingsView() {
     <p class="muted small">只存在這台電腦的 ${esc(k.file)}，不會顯示在畫面上，也不會寫進紀錄。</p>
     <div id="bal"></div></div>`}
     ${k.cross && k.cross.options.length ? `<div class="card"><strong>交叉校稿</strong>
-    <p>最後一輪校稿交給另一家公司的模型看：同一個模型讀偏的地方，它自己校稿常常看不出來，換一家較容易發現。修改與驗收仍由原本的模型做。</p>
+    <p>最後一輪校稿交給另一家公司的模型看：同一個模型讀偏的地方，它自己校稿常常看不出來，換一家較容易發現。修改與驗收仍由原本的模型做。${agyAgent && k.cross.options.some(o => o.model.startsWith("claude/")) ? "選 Claude Opus 時，agy 先單獨讀中文，Claude 再對照原文找錯。" : ""}</p>
     <p><select id="cross"><option value="">關閉（預設）</option>${k.cross.options.map(o => `<option value="${esc(o.model)}" ${k.cross.model === o.model ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select> <button class="btn" id="saveCross">套用</button></p>
     <p class="small muted">打開後會用到那個方案的額度，書的內容也會送到那家公司（${esc(k.cross.options.map(o => o.company).join("、"))}）。沒打開時，驗收報告會寫明這本書只用同一家的模型校稿。</p></div>` : ""}
     <div class="card"><strong>翻譯設定</strong><p>模型與推理程度用預設（目前測試結果最好的組合），不需要選。${plan ? "" : "預算上限會依每本書估價的「最多」金額自動設定，到了會先停下來問你。"}</p></div>
