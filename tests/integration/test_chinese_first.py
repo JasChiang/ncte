@@ -111,7 +111,8 @@ def test_what_the_comparison_finds_goes_back_to_the_translator(conn, small, fixt
     assert {r["unit_id"] for r in found} == b.flag and _job(conn, rid)[1]["retranslated"] == 1
 
 
-@pytest.mark.parametrize(("chinese_first", "sent"), [(True, {"voice", "meaning"}), (False, set())])
+@pytest.mark.parametrize(("chinese_first", "sent"), [(True, {"voice", "meaning", "expression", "style"}),
+                                                       (False, set())])
 def test_what_a_reader_takes_wrongly_is_sent_back_however_it_was_rated(conn, small, fixtures, chinese_first, sent):
     small.context.proofread_chinese_first = chinese_first
     small.context.proofread_chunk_units = 60

@@ -264,7 +264,10 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
     monkeypatch.setenv("NCTE_LLM_PROVIDER", "openrouter")
     zh_path = _make_zh_epub(tmp_path / "銀鑰匙_官方版.epub")
 
+    go = threading.Event()
+
     def fake_extract(payload, _req):
+        go.wait(30)  # still running when the page is told so
         pairs = payload["pairs"]
         hit = next((p for p in pairs if "銀の鍵" in p["ja"] and "銀鑰匙" in p["zh"]), None)
         if not hit:
@@ -296,6 +299,7 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
         # Extract official names & verify status count updated
         st, ex = call(f"/api/book/{bid}/official/extract", {})
         assert st == 200 and ex["running"] is True  # in the background: the page keeps answering meanwhile
+        go.set()
         deadline = time.monotonic() + 30
         while (now := call(f"/api/book/{bid}/official")[1])["extract"]["running"]:
             assert time.monotonic() < deadline

@@ -25,7 +25,6 @@ from .reader import as_exported
 
 CHUNK_UNITS = 60  # paragraphs per request: source and translation side by side (config: proofread_chunk_units)
 BEFORE_UNITS = 6  # paragraphs before the stretch, given to read (not checked)
-HOW_IT_READS = ("expression", "style")  # issues that leave what the text says as it is
 CHINESE_FIRST_AROUND = (10, 5)  # and before and after the shorter stretches read in Chinese alone first (ADR-124)
 CAST_RELATIONS = 4  # relations a person of the stretch gets with the others in it
 

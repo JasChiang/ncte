@@ -181,7 +181,9 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
     if not (style.is_default() or style.auto):
         return {"kept_human_style": 1}
     names = {r["id"]: r["canonical_name"] for r in conn.execute("SELECT id, canonical_name FROM characters")}
-    voices: dict[str, str] = {}
+    # kept with the character's way of speaking: it goes wherever that goes (translation, proofreading, later volumes)
+    voices = {names[refs[p.ref]]: f"指這個角色的代名詞，全書用「{p.pronoun}」" + (f"（{p.note.strip()}）" if p.note.strip() else "")
+              for p in parsed.pronouns if refs.get(p.ref) in names}
     for h in parsed.habits:
         cid = refs.get(h.ref)
         habit = source_form(h.habit_ja)  # the book's words, without a reading they were quoted with
@@ -206,7 +208,7 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
                       voices={**their_voices, **{k: v for k, v in voices.items() if k not in later}}, notes=style.notes,
                       auto=True, volumes={**style.volumes, book_id: mine})
     save_style(conn, book_id, new)
-    return {"habits": len(parsed.habits), "rules": len(new.rules), **({"rules_dropped": lost} if lost else {})}
+    return {"habits": len(parsed.habits), "pronouns": len(parsed.pronouns), "rules": len(new.rules), **({"rules_dropped": lost} if lost else {})}
 
 
 def names_seen(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:

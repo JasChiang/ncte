@@ -41,6 +41,9 @@ def test_warnings():
     assert ("quote_mismatch", "low") in run("『ＫＡＳＳＥＮ』という遊戲", "「KASSEN」這款遊戲")  # 『』 written 「」: not the source's kind, a slip
     assert ("quote_mismatch", "medium") in run("「行くぞ」と『彼』は言った", "他說：「走吧")  # a quote lost or left open
     assert ("non_taiwan_glyph", "error") in run("これは国です", "这是国家")  # slid into Simplified: retried
+    assert ("non_taiwan_glyph", "error") in run("モフりたい。", "好想用力撸個夠。")  # one Simplified form no list had
+    assert ("non_taiwan_glyph", "error") in run("絶望的な状況", "絕望的狀况")
+    assert run("「坂本さん、ああ神よ」", "「坂本先生，啊啊，神啊，感謝祢，咔、噼啪、苷」") == set()  # no other form
     assert ("number_mismatch", "low") in run("１２歳の春だった", "那是十二歲的春天")
     assert ("ruby_notation_leak", "medium") in run("強敵《とも》だ", "強敵《とも》啊", ruby=1)
 

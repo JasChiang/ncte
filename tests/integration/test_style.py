@@ -217,14 +217,15 @@ def test_the_model_chooses_a_house_style_after_reading_unless_a_person_set_one(c
         asked.append(payload)
         ref = payload["characters"][0]["ref"]
         return {"honorifics": "explicit", "honorifics_reason": "t", "rules": ["身分敬稱「様」譯作「大人」"],
-                "habits": [{"ref": ref, "habit_ja": "〜っす", "render_zh": "〜啦", "note": ""}]}
+                "habits": [{"ref": ref, "habit_ja": "〜っす", "render_zh": "〜啦", "note": ""}],
+                "pronouns": [{"ref": ref, "pronoun": "牠", "note": "是貓"}]}
 
     llm = FakeLLM(responders={**RESPONDERS, "house_style": house})
     book, _, _ = run_book(conn, cfg, fixtures["basic"], llm, mode="context")
     assert asked and "address_forms" in asked[0] and asked[0]["characters"][0]["lines"]
     st = load_style(conn, book.id)
     assert st.auto and st.honorifics == "explicit" and st.rules == ["身分敬稱「様」譯作「大人」"]
-    assert any("〜っす" in v for v in st.voices.values())
+    assert any("〜っす" in v and v.startswith("指這個角色的代名詞，全書用「牠」（是貓）") for v in st.voices.values())
     save_style(conn, book.id, SeriesStyle(honorifics="omit"))  # a person's choice
     run_book(conn, cfg, fixtures["basic"], llm, mode="context", force=True)
     assert load_style(conn, book.id).honorifics == "omit"  # kept

@@ -586,6 +586,9 @@ def merge_characters(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> No
             set_gender(conn, g_drop["book_id"], keep_id, g_drop["gender"], ordinal=g_drop["ordinal"],
                        quote=g_drop["evidence_quote"], origin=g_drop["origin"], certainty=g_drop["certainty"],
                        basis=g_drop["basis"])
+            if g_drop["hint_ordinal"] is not None:
+                set_gender(conn, g_drop["hint_book_id"], keep_id, g_drop["gender"], ordinal=g_drop["hint_ordinal"],
+                           quote=g_drop["hint_quote"], origin="llm", certainty="inferred")
             conn.execute("DELETE FROM character_gender WHERE character_id=?", (drop_id,))
     # scene states and naming proposals refer to characters by id
     for rid, blob in conn.execute("SELECT rowid, state_json FROM scenes WHERE instr(state_json, ?) > 0",
@@ -661,9 +664,10 @@ def set_gender(conn: sqlite3.Connection, book_id: str, character_id: str, gender
     """Record a character's gender. ``explicit``: the text states it (彼女, 少年 …, or the narration places
     them: 女子高生, a uniform skirt, counted among the girls); ``inferred``: speech style or similar. Explicit
     evidence outranks inferred; the earliest evidence of the same rank is kept (visible from there on);
-    disagreeing evidence of the same rank makes it 'conflict' (shown to no one). A human setting wins over
-    everything. ``basis`` is what kind of evidence the model read it from (stated, described, belief, inferred),
-    kept with the evidence it describes. Returns the stored value."""
+    disagreeing evidence of the same rank makes it 'conflict' (shown to no one). An inferred gender that explicit
+    evidence further on bears out stays known, as inferred, from where it was first read (``hint_*``, ADR-125). A human
+    setting wins over everything. ``basis`` is what kind of evidence the model read it from (stated, described, belief,
+    inferred), kept with the evidence it describes. Returns the stored value."""
     from ..series import pos
 
     rank = {"inferred": 0, "explicit": 1, "human": 2}
@@ -671,25 +675,46 @@ def set_gender(conn: sqlite3.Connection, book_id: str, character_id: str, gender
     row = conn.execute("SELECT * FROM character_gender WHERE character_id=?", (character_id,)).fetchone()
     old_rank = -1 if row is None else rank["human"] if row["origin"] == "human" else rank.get(row["certainty"], 1)
 
-    def put() -> None:
+    here = pos(conn, book_id, ordinal)
+
+    def put(hint: tuple[str, int, str | None] | None = None) -> None:
         conn.execute("INSERT OR REPLACE INTO character_gender(character_id, gender, book_id, ordinal, evidence_quote, "
-                     "origin, updated_at, certainty, basis) VALUES (?,?,?,?,?,?,?,?,?)",
+                     "origin, updated_at, certainty, basis, hint_book_id, hint_ordinal, hint_quote) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                      (character_id, gender, book_id, ordinal, (quote or "")[:200] or None, origin, utcnow(),
-                      "explicit" if origin == "human" else certainty, None if origin == "human" else basis))
+                      "explicit" if origin == "human" else certainty, None if origin == "human" else basis,
+                      *(hint or (None, None, None))))
 
     if row is None or new_rank > old_rank or origin == "human":
-        put()
+        borne_out = row is not None and origin != "human" and row["gender"] == gender and \
+            pos(conn, row["book_id"], row["ordinal"]) < here
+        put((row["book_id"], row["ordinal"], row["evidence_quote"]) if borne_out else None)
         return gender
     if new_rank < old_rank or row["gender"] == "conflict":
+        if row["gender"] == gender and row["origin"] != "human" and here < _gender_from(conn, row):
+            conn.execute("UPDATE character_gender SET hint_book_id=?, hint_ordinal=?, hint_quote=? WHERE character_id=?",
+                         (book_id, ordinal, (quote or "")[:200] or None, character_id))
         return str(row["gender"])
     if row["gender"] != gender:
         conn.execute("UPDATE character_gender SET gender='conflict', updated_at=? WHERE character_id=?",
                      (utcnow(), character_id))
         return "conflict"
-    if pos(conn, book_id, ordinal) < pos(conn, row["book_id"], row["ordinal"]):
+    if here < pos(conn, row["book_id"], row["ordinal"]):
+        if here <= _gender_from(conn, row):  # nothing comes before it any more
+            conn.execute("UPDATE character_gender SET hint_book_id=NULL, hint_ordinal=NULL, hint_quote=NULL WHERE "
+                         "character_id=?", (character_id,))
         conn.execute("UPDATE character_gender SET book_id=?, ordinal=?, evidence_quote=?, basis=?, updated_at=? "
                      "WHERE character_id=?", (book_id, ordinal, (quote or "")[:200] or None, basis, utcnow(), character_id))
     return gender
+
+
+def _gender_from(conn: sqlite3.Connection, row: sqlite3.Row) -> tuple[float, int]:
+    """Where the gender is first known, by whatever evidence."""
+    from ..series import pos
+
+    if row["hint_ordinal"] is not None:
+        return pos(conn, row["hint_book_id"], row["hint_ordinal"])
+    return pos(conn, row["book_id"], row["ordinal"])
 
 
 def gender_at(conn: sqlite3.Connection, character_id: str, hz: tuple[float, int]) -> str | None:
@@ -703,9 +728,28 @@ def gender_view(conn: sqlite3.Connection, character_id: str, hz: tuple[float, in
     from ..series import pos
 
     row = conn.execute("SELECT * FROM character_gender WHERE character_id=?", (character_id,)).fetchone()
-    if row is None or row["gender"] not in ("female", "male") or pos(conn, row["book_id"], row["ordinal"]) > hz:
+    if row is None or row["gender"] not in ("female", "male") or _gender_from(conn, row) > hz:
         return None
-    return str(row["gender"]), str(row["certainty"])
+    return str(row["gender"]), str(row["certainty"]) if pos(conn, row["book_id"], row["ordinal"]) <= hz else "inferred"
+
+
+def gender_stated(conn: sqlite3.Connection, character_id: str, hz: tuple[float, int]) -> str | None:
+    """The gender the source states somewhere, from the first sign of it on: a scene may only suggest what a later one
+    writes out. For checks made after the book was read, which another look decides (with ``gender_hint``); the cards say
+    「inferred」 there."""
+    g = gender_view(conn, character_id, hz)
+    whole = gender_view(conn, character_id, (float("inf"), 1 << 62))
+    return g[0] if g and whole and whole[1] == "explicit" else None
+
+
+def gender_hint(conn: sqlite3.Connection, character_id: str, hz: tuple[float, int]) -> str | None:
+    """The words the gender was first read from, while nothing up to ``hz`` states it yet (it is stated further on)."""
+    from ..series import pos
+
+    row = conn.execute("SELECT * FROM character_gender WHERE character_id=?", (character_id,)).fetchone()
+    if row is None or row["hint_ordinal"] is None or pos(conn, row["book_id"], row["ordinal"]) <= hz:
+        return None
+    return str(row["hint_quote"] or "")
 
 
 def gender_basis(conn: sqlite3.Connection, character_id: str) -> str | None:

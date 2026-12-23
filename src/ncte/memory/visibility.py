@@ -207,7 +207,7 @@ def character_view(conn: sqlite3.Connection, book_id: str, c: Any, upto: int,
         g = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? LIMIT 1",
                          (book_id, head)).fetchone()
         zh = g[0] if g else None
-    from .repository import gender_basis, gender_view
+    from .repository import gender_basis, gender_hint, gender_view
 
     out: dict[str, Any] = {"name_ja": head, "name_zh": zh, "aliases_ja": [n for n in shown if n != head]}
     if (when := c["period"] if "period" in c.keys() else None) is not None:
@@ -219,7 +219,9 @@ def character_view(conn: sqlite3.Connection, book_id: str, c: Any, upto: int,
         out["narrator"] = True
     if g := gender_view(conn, c["id"], hz):
         out["gender"] = g[0] if g[1] == "explicit" else f"{g[0]} (inferred)"
-        if basis := gender_basis(conn, c["id"]):  # shown by the narration or someone's belief: a reveal may overturn it
+        # shown by the narration or someone's belief: a reveal may overturn it (the basis is that of the evidence kept,
+        # which may still be ahead)
+        if (basis := gender_basis(conn, c["id"])) and gender_hint(conn, c["id"], hz) is None:
             out["gender_basis"] = basis
     return out
 

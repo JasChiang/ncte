@@ -1585,9 +1585,9 @@ class ContextOrchestrator(Orchestrator):
                               f"{it.problem[:300]}" + (f" → {it.fix[:160]}" if it.fix.strip() else ""),
                               translation_id=tids[it.unit_id])
                 continue
-            # a small slip is not worth a retranslation — but beside the Chinese reading, what a reader takes wrongly is
-            # no small slip whatever it was rated: only how it reads and house style are (ADR-124; every fix is checked)
-            slip = it.severity == "low" and (not compared or it.kind in proofread.HOW_IT_READS)
+            # a small slip is not worth a retranslation — but beside the Chinese reading a low one is a place where that
+            # reader stopped or read something else, and goes back like the others (ADR-124, 125; every fix is checked)
+            slip = it.severity == "low" and not compared
             if it.unit_id not in valid or slip or not it.problem.strip():
                 continue
             if (it.unit_id, f"review:proofread_{it.kind}") in conflicts:

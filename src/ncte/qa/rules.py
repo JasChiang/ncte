@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from ..epub.units import PH_RE, InlineSpec, match_text, validate_placeholders
@@ -45,6 +46,33 @@ NON_TW_GLYPHS = set(
 JA_TO_TW = dict(zip("竜気剣戦様図読続関鉄声楽薬処帰険験駅壊黒覚歳歩変実単広売拠払隠懐権",
                     "龍氣劍戰樣圖讀續關鐵聲樂藥處歸險驗驛壞黑覺歲步變實單廣賣據拂隱懷權", strict=True))
 ALWAYS_CHINESE = set(JA_TO_TW)
+
+
+@lru_cache(maxsize=1)
+def non_tw_glyphs() -> frozenset[str]:
+    """The program's own list, and every character that is only a Simplified form: in the mainland's standard set
+    (GB 2312), not in Taiwan's (Big5), and OpenCC writes it another way in Traditional (撸 → 擼, 况 → 況). 坂, 咔, 噼 have
+    no other form and are left alone, and so is 祢, which Taiwan writes to a god. Without OpenCC: the list only."""
+    try:
+        import opencc
+    except ImportError:
+        return frozenset(NON_TW_GLYPHS)
+    trad = opencc.OpenCC("s2t")
+    found = set(NON_TW_GLYPHS) | {"着"}  # (OpenCC keeps 着 as Traditional; Taiwan writes 著)
+    for hi in range(0xB0, 0xF8):
+        for lo in range(0xA1, 0xFF):
+            try:
+                ch = bytes((hi, lo)).decode("gb2312")
+            except UnicodeDecodeError:
+                continue
+            try:
+                ch.encode("big5")
+            except UnicodeEncodeError:
+                if trad.convert(ch) != ch:
+                    found.add(ch)
+    return frozenset(found - {"祢"})
+
+
 PLAIN_KINDS = {"head_title", "ncx", "opf_title"}
 # Chinese slurs / strongly derogatory words that a literal rendering can produce by accident
 # (黒鬼 "black ogre" → 黑鬼, a racial slur in Chinese). Flagged for human review, never auto-fixed.
@@ -199,7 +227,7 @@ def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: 
     if canto:
         add("cantonese", "error", f"Cantonese wording {'、'.join(canto)}: use natural Taiwan Mandarin (render dialects "
                                   f"such as Kansai-ben through tone and word choice, not Cantonese)")
-    bad = sorted({ch for ch in vis if ch in NON_TW_GLYPHS})
+    bad = sorted({ch for ch in vis if ch in non_tw_glyphs()})
     # not copied from the source: the output slid into Simplified; a Japanese form with a Chinese one (竜→龍, 剣→劍)
     # is wrong even when the source has it — only 円/桜-like forms that a name or currency may keep are excused
     drift = [ch for ch in bad if ch not in vis_src or ch in ALWAYS_CHINESE]

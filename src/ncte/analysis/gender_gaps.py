@@ -79,10 +79,11 @@ def candidates(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
         # a gender read only later than the card is first there leaves the stretch before it without one: asked with
         # sentences up to where it was read (a person's choice, or one known from the start, is no gap)
         g = genders.get(c["id"])
-        if g is not None and (g["origin"] == "human" or g["book_id"] != book_id
-                              or g["ordinal"] <= start):
+        first = None if g is None else (g["book_id"], g["ordinal"]) if g["hint_ordinal"] is None else \
+            (g["hint_book_id"], g["hint_ordinal"])
+        if g is not None and first is not None and (g["origin"] == "human" or first[0] != book_id or first[1] <= start):
             continue
-        until = g["ordinal"] if g is not None else None
+        until = first[1] if first is not None else None
 
         def ok(uid: str, lo: int = start, hi: int | None = until) -> bool:  # this stretch only
             o = paras[uid]["ordinal"]

@@ -492,10 +492,18 @@ class SpeechHabit(_M):
     note: str = ""
 
 
+class CharacterPronoun(_M):
+    """What a character who is no human is called by in Chinese, the same through the book (ADR-125)."""
+    ref: str
+    pronoun: Literal["他", "她", "牠", "它", "祂"]
+    note: str = ""  # why; and from when another one holds, when the character changes
+
+
 class HouseStyleOutput(_M):
     honorifics: Literal["natural", "explicit", "omit"]
     honorifics_reason: str = ""
     habits: list[SpeechHabit] = Field(default_factory=list)
+    pronouns: list[CharacterPronoun] = Field(default_factory=list)
     rules: list[str] = Field(default_factory=list)
     # a later volume (ADR-120): refs of the series' earlier rules a rule above now says, or that contradict it
     drop_rules: list[str] = Field(default_factory=list)

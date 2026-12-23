@@ -50,7 +50,7 @@ def _plural(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str
     alone, as is a unit whose lines go to different groups."""
     import json
 
-    from ..memory.repository import gender_view
+    from ..memory.repository import gender_stated
 
     if "你們" not in text and "妳們" not in text:
         return None
@@ -60,10 +60,10 @@ def _plural(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str
     if len(groups) != 1:
         return None
     hz = pos(conn, book_id, unit["ordinal"])
-    genders = [gender_view(conn, c, hz) for c in next(iter(groups))]
-    if any(not g or g[1] != "explicit" for g in genders):
+    genders = [gender_stated(conn, c, hz) for c in next(iter(groups))]
+    if not all(genders):
         return None
-    women = all(g and g[0] == "female" for g in genders)
+    women = all(g == "female" for g in genders)
     if women and "你們" in text and "妳們" not in text:
         return "the line is said to several people, all female: 你們 should be 妳們"
     if not women and "妳們" in text and "你們" not in text:
@@ -73,7 +73,8 @@ def _plural(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str
 
 def _by_addressee(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str) -> str | None:
     """The reading said who the unit's lines are said to (one person, the same for every line): their gender, written
-    in the source (not inferred), against a lone 你／妳 in the translation. 你們／妳們 (a group) are left alone.
+    in the source (not only inferred; from the first sign of it on, ADR-125), against a lone 你／妳 in the translation.
+    你們／妳們 (a group) are left alone.
 
     Who a line is said to is mostly read from the scene, not written out: such a line is flagged too, and the evidence
     says so (ADR-123). The model's check decides from the lines around it (``confirm_flags``)."""
@@ -87,18 +88,21 @@ def _by_addressee(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, tex
         stated = stated and (not ids or u[1] == "explicit")
     if len(to) != 1:
         return None
-    from ..memory.repository import gender_view
+    from ..memory.repository import gender_hint, gender_stated
 
-    g = gender_view(conn, next(iter(to)), pos(conn, book_id, unit["ordinal"]))
-    if not g or g[1] != "explicit":
+    hz = pos(conn, book_id, unit["ordinal"])
+    g = gender_stated(conn, next(iter(to)), hz)
+    if not g:
         return None
     singular = text.replace("你們", "").replace("妳們", "")
     name = conn.execute("SELECT coalesce(display_name_zh, canonical_name) FROM characters WHERE id=?", (next(iter(to)),)).fetchone()
-    said_to = f"the line is said to {name[0] if name else '?'} ({g[0]})"
+    said_to = f"the line is said to {name[0] if name else '?'} ({g})"
     if not stated:
         said_to += ", as inferred from the scene"
-    if g[0] == "female" and "你" in singular and "妳" not in singular:
+    if (hint := gender_hint(conn, next(iter(to)), hz)) is not None:
+        said_to += f"; the source tells the gender first in 「{hint[:80]}」, before this line, and states it later in the book"
+    if g == "female" and "你" in singular and "妳" not in singular:
         return f"{said_to}: 你 should be 妳"
-    if g[0] == "male" and "妳" in singular and "你" not in singular:
+    if g == "male" and "妳" in singular and "你" not in singular:
         return f"{said_to}: 妳 should be 你"
     return None

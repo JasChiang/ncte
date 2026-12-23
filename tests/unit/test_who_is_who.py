@@ -343,3 +343,61 @@ def test_an_unnamed_narrator_may_be_the_narrator_of_an_earlier_volume(conn):
     asked = verify.narrator_items(conn, "b2", names)
     assert set(asked[0]["candidates"]) == {hero, later}
 
+
+
+def test_a_gender_first_only_suggested_is_not_lost_when_a_later_scene_states_it(conn):
+    """Her own guess early, the text itself six hundred paragraphs on: she was unknown again in between, and was
+    called 你 (ADR-125)."""
+    from ncte.memory.repository import gender_stated, gender_view, set_gender
+    from ncte.series import pos
+
+    cid, book = card(conn, 1, 1, "ミナ", "米娜"), "b1"
+
+    def at(o: int):
+        return gender_view(conn, cid, pos(conn, book, o)), gender_stated(conn, cid, pos(conn, book, o))
+
+    def told(gender, ordinal, certainty):
+        set_gender(conn, book, cid, gender, ordinal=ordinal, quote="q", origin="llm", certainty=certainty)
+
+    conn.execute("DELETE FROM character_gender")
+    told("female", 5, "inferred")
+    assert at(4) == (None, None) and at(5) == (("female", "inferred"), None)  # a guess alone is no ground for a check
+    told("female", 60, "explicit")
+    assert at(4) == (None, None) and at(5) == (("female", "inferred"), "female") and at(60)[0] == ("female", "explicit")
+    told("female", 3, "explicit")  # stated before it was suggested
+    assert at(3) == (("female", "explicit"), "female")
+    # chapters are read side by side: the later one may answer first
+    conn.execute("DELETE FROM character_gender")
+    told("female", 60, "explicit")
+    told("female", 5, "inferred")
+    told("female", 9, "inferred")
+    assert at(5)[0] == ("female", "inferred") and at(4)[0] is None
+    # a guess the source contradicts is dropped, wherever it came from
+    conn.execute("DELETE FROM character_gender")
+    told("male", 5, "inferred")
+    told("female", 60, "explicit")
+    told("male", 4, "inferred")
+    assert at(5) == (None, None) and at(60)[0] == ("female", "explicit")
+
+
+def test_a_line_said_to_someone_whose_gender_is_only_suggested_so_far_is_checked_once_the_book_states_it(conn):
+    from ncte.qa import second_person
+
+    she, he = card(conn, 1, 1, "ミナ", "米娜"), card(conn, 1, 1, "黒豹", "黑豹")
+    for o in (3, 10):
+        line(conn, 1, o, he)
+        conn.execute("UPDATE utterances SET addressee_ids_json=?, addressee_status='inferred' WHERE unit_id=?",
+                     (json.dumps([she]), f"b1u{o}"))
+    repo.set_gender(conn, "b1", she, "female", ordinal=5, quote="女の子だと思う", origin="llm", certainty="inferred")
+
+    def found(o: int):
+        return second_person.check(conn, "b1", conn.execute("SELECT * FROM units WHERE id=?", (f"b1u{o}",)).fetchone(),
+                                   "『我就養著你吧。』")
+
+    assert found(10) is None  # nothing states it yet
+    repo.set_gender(conn, "b1", she, "female", ordinal=40, quote="q", origin="llm", certainty="explicit")
+    ev = found(10) or ""  # the words it was read from go with the flag: the model's check decides whether they tell
+    from ncte.translation.review import _addressees
+
+    assert _addressees(conn, "b1u10")[0]["gender"] == "female (first told by 「女の子だと思う」, stated later in the book)"
+    assert "「女の子だと思う」" in ev and "你 should be 妳" in ev and found(3) is None  # before any sign: left alone
