@@ -313,7 +313,9 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
     ("verify", "post_read"),
     ("naming", "post_read"),
     ("translate", "translate"),
-    ("proofread", "check"),
+    ("review", "check"),
+    ("chinese_read", "chinese"),  # never in a session that has seen the source (ADR-124)
+    ("proofread", "proofread"),
     ("reader", "check"),
     ("fix_check:proofread", "check"),
 ])

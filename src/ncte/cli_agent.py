@@ -94,7 +94,7 @@ def agent_agy(
             else:
                 result.update(runner.serve(workspace, epub_path, limit=limit_units,
                                            read_only=read_only, max_concurrency=max(2, workers),
-                                           cross_proofread=cross_proofread,
+                                           cross_proofread=cross_proofread, chinese_first=True,
                                            stop=stop, log=typer.echo))
         except BaseException as exc:
             err.append(exc)

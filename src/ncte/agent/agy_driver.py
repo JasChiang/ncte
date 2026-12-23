@@ -61,7 +61,8 @@ _PHASE_OF: dict[str, str] = {
     "review": "check",
     "confirm": "check",
     "false_friends": "check",
-    "proofread": "check",
+    "proofread": "proofread",
+    "chinese_read": "chinese",  # sessions of its own: they must not have seen the source (ADR-124)
     "reader": "check",
     "fix_check": "check",
 }
@@ -70,8 +71,15 @@ _PHASE_LABEL: dict[str, str] = {
     "read": "讀場景與建立記憶",
     "post_read": "讀後整理（覆核／關係／印象／體例／術語／定名）",
     "translate": "翻譯正文",
+    "chinese": "只讀中文（校稿的第一步）",
+    "proofread": "對照原文校稿",
     "check": "校稿與檢查",
 }
+
+
+# Finding what is wrong takes a session's whole attention: sessions that went on from stretch to stretch reported half
+# as much as sessions started for a single stretch, with the same model, rules and text (ADR-124; one run of each)
+ONE_TASK_PHASES = ("chinese", "proofread")
 
 
 def phase_of(stage: str) -> str:
@@ -136,6 +144,8 @@ def _phase_cap(phase: str, max_tasks: int) -> int:
         return min(max_tasks, 6)
     if phase == "read":
         return min(max_tasks, 8)
+    if phase in ONE_TASK_PHASES:
+        return 1
     return max_tasks
 
 
@@ -385,6 +395,7 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
     lock = threading.Lock()
     running: dict[str, tuple[threading.Thread, str]] = {}  # worker_id -> (thread, phase)
     last_busy: dict[str, float] = {}  # worker_id -> when it was last seen with a task (or started)
+    served: set[str] = set()  # worker_ids seen with a task: a session for one task takes no second one
     done_results: list[tuple[str, str, int, dict[str, Any]]] = []
     fatal_err: NCTEError | None = None
     pause_until = 0.0
@@ -465,10 +476,12 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
             # beyond those (steps that ask one question at a time stay in one session)
             for wid in running.keys() & q.claim_owners():
                 last_busy[wid] = now_mono
+                served.add(wid)
             if len(running) < workers:
                 holding = q.claim_owners()
                 idle = Counter(ph for w, (_, ph) in running.items()
-                               if w not in holding and now_mono - last_busy[w] < IDLE_SECONDS)
+                               if w not in holding and now_mono - last_busy[w] < IDLE_SECONDS
+                               and not (ph in ONE_TASK_PHASES and w in served))
                 for tid in q.open_unclaimed():
                     if len(running) >= workers:
                         break
@@ -489,6 +502,7 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                     log(f"Antigravity Translation Agent（{model}）[{wid}]：啟動{scope}工作對話…")
                     t = threading.Thread(target=_worker_body, args=(wid, phase), daemon=True, name=f"ncte-agy-{wid}")
                     running[wid] = (t, phase)
+                    served.discard(wid)
                     last_busy[wid] = now_mono
                     t.start()
             time.sleep(0.2)

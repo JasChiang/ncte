@@ -25,6 +25,8 @@ from .reader import as_exported
 
 CHUNK_UNITS = 60  # paragraphs per request: source and translation side by side (config: proofread_chunk_units)
 BEFORE_UNITS = 6  # paragraphs before the stretch, given to read (not checked)
+HOW_IT_READS = ("expression", "style")  # issues that leave what the text says as it is
+CHINESE_FIRST_AROUND = (10, 5)  # and before and after the shorter stretches read in Chinese alone first (ADR-124)
 CAST_RELATIONS = 4  # relations a person of the stretch gets with the others in it
 
 
@@ -281,6 +283,32 @@ def notes(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]], be
         if defs := definitions_for(conn, book_id, text, end):
             out["term_definitions"] = defs
     return out
+
+
+def around(parts: list[list[dict[str, Any]]], prev: list[dict[str, Any]], before: int, after: int
+           ) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    """For each stretch, the paragraphs just before and just after it in the same chapter, to read and not to check
+    (``prev``: the ones before the first stretch, of a pass resumed after them)."""
+    flat = [*prev, *(p for part in parts for p in part)]
+    i = len(prev)
+    befores, afters = [], []
+    for part in parts:
+        href, j = part[0]["_href"], i + len(part)
+        befores.append([p for p in flat[max(0, i - before):i] if p["_href"] == href])
+        afters.append([p for p in flat[j:j + after] if p["_href"] == part[-1]["_href"]])
+        i = j
+    return befores, afters
+
+
+def chinese_payload(part: list[dict[str, Any]], before: list[dict[str, Any]], after: list[dict[str, Any]],
+                    people: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the reader of the Chinese alone gets (ADR-124): the translation and who is in the book — nothing of the
+    source, nor what was read from it (speakers, omitted subjects, renderings)."""
+    keep = ("name", "gender", "narrator", "relations")
+    return {"task": "chinese_read", **({"context_before": [{"zh": p["zh"]} for p in before]} if before else {}),
+            "paragraphs": [{"unit_id": p["unit_id"], "zh": p["zh"]} for p in part],
+            **({"context_after": [{"zh": p["zh"]} for p in after]} if after else {}),
+            "people": [{k: c[k] for k in keep if k in c} for c in people]}
 
 
 FIX_NOTE = ("對照校稿認為這段譯文有誤（見說明）。請對照原文與前後文判斷：說明正確就改正，只改那個錯，其他照舊；"

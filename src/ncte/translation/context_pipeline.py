@@ -1337,6 +1337,9 @@ class ContextOrchestrator(Orchestrator):
             self._proofread_stage = CROSS_PROOFREAD if cross and k == len(passes) else "proofread"
             with self.lock:
                 parts, befores, afters = self._gap_stretches(proofread, gaps, story)
+            if self._chinese_first() and self._read_chinese(parts, befores, afters):
+                stopped = True  # nothing of this pass asked yet: its paragraphs stay listed
+                continue
             came: set[str] = set()
             following = {id(part): a for part, a in zip(parts, afters, strict=True)}
 
@@ -1384,7 +1387,7 @@ class ContextOrchestrator(Orchestrator):
         """The paragraphs without a verdict as stretches: ones next to each other go together (up to the stretch
         size), each stretch with the paragraphs just before and just after it in the same chapter to read (not
         checked; as many as a stretch gets before it)."""
-        size = self.cfg.context.proofread_chunk_units
+        size = self._stretch_units()
         parts: list[list[dict[str, Any]]] = []
         befores: list[list[dict[str, Any]]] = []
         for x in [x for part in proofread.chunks(self.conn, self.book.id, gaps, size=1 << 30, story=story)
@@ -1400,6 +1403,41 @@ class ContextOrchestrator(Orchestrator):
                    if a["_href"] == part[-1]["_href"]] for part in parts]
         return parts, befores, afters
 
+    def _chinese_first(self) -> bool:
+        """Whether this pass reads the Chinese on its own first (ADR-124); a pass on another company's model does not."""
+        from ..config import CROSS_PROOFREAD, proofread_chinese_first
+
+        return proofread_chinese_first(self.cfg) and getattr(self, "_proofread_stage", "") != CROSS_PROOFREAD
+
+    def _stretch_units(self) -> int:
+        c = self.cfg.context
+        return c.proofread_compare_units if self._chinese_first() else c.proofread_chunk_units
+
+    def _read_chinese(self, parts: list[list[dict[str, Any]]], befores: list[list[dict[str, Any]]],
+                      afters: list[list[dict[str, Any]]]) -> bool:
+        """ADR-124: every stretch's Chinese read by a request that sees nothing else, before any of them is compared
+        with its source; each paragraph gets what was read (``zh_reading``). A stretch whose reading failed goes to
+        the usual proofreading, so it is still checked. A resumed run takes the readings it has. True when stopped."""
+        from ..analysis import proofread
+
+        with self.lock:
+            asks = [proofread.chinese_payload(part, before, after, proofread.cast(self.conn, self.book.id, part))
+                    for part, before, after in zip(parts, befores, afters, strict=True)]
+        got, stopped = self._ask_groups("chinese_read", load_prompt("chinese_read"), asks, "paragraphs",
+                                        "proofreading (the Chinese on its own)")
+        if stopped:
+            return True
+        n = 0
+        for part, r in zip(parts, got, strict=True):
+            read = {p.unit_id: p for p in r[0].paragraphs} if r is not None and r[0] is not None else {}
+            for p in part:
+                if (x := read.get(p["unit_id"])) is not None:
+                    p["zh_reading"] = x.model_dump(exclude={"unit_id"})
+                    n += 1
+        total = sum(map(len, parts))
+        self.log(f"proofreading: the Chinese of {n} of {total} paragraphs read on its own; now against the source")
+        return False
+
     def _proofread_once(self, saved: dict[str, Any], prompt: Any, record_job: bool,
                         mark: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """One pass over the book (or the chosen paragraphs), from where ``saved`` says a stopped attempt got to.
@@ -1413,36 +1451,51 @@ class ContextOrchestrator(Orchestrator):
         wanted = set(self.opts.unit_ids) if self.opts.unit_ids else None
         with self.lock:
             story = self._story_files()
-            parts = proofread.chunks(self.conn, self.book.id, wanted, size=self.cfg.context.proofread_chunk_units,
+            n_before, n_after = proofread.CHINESE_FIRST_AROUND if self._chinese_first() else (proofread.BEFORE_UNITS, 0)
+            parts = proofread.chunks(self.conn, self.book.id, wanted, size=self._stretch_units(),
                                      after=after, story=story, since=saved.get("since_translation_id"))
-            prev = proofread.tail(self.conn, self.book.id, after, wanted, story=story) if after is not None else []
+            prev = proofread.tail(self.conn, self.book.id, after, wanted, n=n_before, story=story) \
+                if after is not None else []
         stats = {**new_stats(checked=0, blocked=0, failed=0), **saved}
-        befores = []
-        for part in parts:
-            # the end of the stretch before, in the same chapter: read for who is talking and about what, not checked
-            befores.append([p for p in prev[-proofread.BEFORE_UNITS:] if p["_href"] == part[0]["_href"]])
-            prev = part
+        # the paragraphs before, in the same chapter: read for who is talking and about what, not checked
+        befores, afters = proofread.around(parts, prev, n_before, n_after)
+        if self._chinese_first():
+            todo = [k for k, p in enumerate(parts) if not {x["unit_id"] for x in p} <= set(beyond)]
+            if self._read_chinese([parts[k] for k in todo], [befores[k] for k in todo], [afters[k] for k in todo]):
+                return stats, True
+        following = {id(part): a for part, a in zip(parts, afters, strict=True)}
         stopped = self._stretches("proofread", "proofreading", parts, befores,
-                                  lambda part, before, counts: self._proofread_part(part, before, prompt, counts),
+                                  lambda part, before, counts: self._proofread_part(part, before, prompt, counts,
+                                                                                    following[id(part)]),
                                   stats, after, beyond, record_job, lambda: new_stats(checked=0, blocked=0, failed=0),
                                   mark=mark)
         return stats, stopped
 
-    def _verdicts_asked_again(self, parsed: Any, valid: set[str], visible: list[dict[str, Any]],
-                              cast: Any, extra: dict[str, Any], stage: str, prompt: Any) -> Any:
+    def _ask_proofread(self, stage: str, prompt: Any, payload: dict[str, Any], blocked: list[str]) -> Any:
+        """One stretch's request, in halves when refused. An answer given beside the Chinese reading (ADR-124) says
+        where the two do not meet: that is its verdict on the paragraph."""
+        from ..llm.schemas import ParagraphCheck, ProofreadCompareOutput, ProofreadOutput
+
+        parsed = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
+                               payload, "paragraphs", blocked)
+        if isinstance(parsed, ProofreadCompareOutput):
+            return ProofreadOutput(checked=[ParagraphCheck(unit_id=c.unit_id, gist=c.differs, ok=not c.differs.strip())
+                                            for c in parsed.checked], issues=parsed.issues)
+        return parsed
+
+    def _verdicts_asked_again(self, parsed: Any, valid: set[str], payload: dict[str, Any], stage: str,
+                              prompt: Any) -> Any:
         """With verdicts asked for: the paragraphs a stretch's answer left without one are sent again, alone (once);
         the rest is not checked twice. What still has none is counted as not looked at."""
         from ..llm.schemas import ProofreadOutput
 
         answered = {c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues}
-        missing = [p for p in visible if p["unit_id"] in valid - answered]
+        missing = [p for p in payload["paragraphs"] if p["unit_id"] in valid - answered]
         if not missing:
             return parsed
         blocked: list[str] = []
         try:
-            again = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
-                                  {"task": "proofread", "paragraphs": missing, "characters": cast, **extra,
-                                   "verdicts": True}, "paragraphs", blocked)
+            again = self._ask_proofread(stage, prompt, {**payload, "paragraphs": missing}, blocked)
         except FatalAPIError:
             raise
         except LLMError:
@@ -1466,16 +1519,21 @@ class ContextOrchestrator(Orchestrator):
                                     volume=self.volume, revealed=self.link_revealed,
                                     definitions=self.cfg.context.term_definitions,
                                     compact=self.cfg.translation.compact_payload)
-        if after:  # what follows, to read and not to check (a stretch of paragraphs asked again, ADR-098)
+        if after:  # what follows, to read and not to check (paragraphs asked again, ADR-098; ADR-124)
             extra["context_after"] = [{"ja": a["ja"], "zh": a["zh"]} for a in after]
-        visible = [{k: v for k, v in p.items() if not k.startswith("_")} for p in part]
+        compared = any("zh_reading" in p for p in part)  # else its Chinese could not be read: checked as usual
+        if compared:
+            prompt = load_prompt("proofread_compare")
+        verdicts = compared or self.cfg.context.proofread_verdicts
+        # who does an omitted action is read from the source again here, as measured: not handed over (ADR-124)
+        visible = [{k: v for k, v in p.items() if not k.startswith("_") and not (compared and k == "actions")}
+                   for p in part]
+        payload = {"task": "proofread", "paragraphs": visible, "characters": cast, **extra,
+                   **({"chinese_read": True} if compared else {"verdicts": True} if verdicts else {})}
         blocked: list[str] = []
         try:  # the content filter may refuse a stretch; it is then checked in halves
             stage = getattr(self, "_proofread_stage", "proofread")
-            parsed = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
-                                   {"task": "proofread", "paragraphs": visible, "characters": cast, **extra,
-                                    **({"verdicts": True} if self.cfg.context.proofread_verdicts else {})},
-                                   "paragraphs", blocked)
+            parsed = self._ask_proofread(stage, prompt, payload, blocked)
         except FatalAPIError:
             raise
         except LLMError as exc:
@@ -1492,8 +1550,8 @@ class ContextOrchestrator(Orchestrator):
         assert isinstance(parsed, ProofreadOutput)
         valid = {p["unit_id"] for p in part} - set(blocked)  # what was really checked against the source
         looked = valid
-        if self.cfg.context.proofread_verdicts:  # paragraphs the model gave no verdict for were not looked at (ADR-055)
-            parsed = self._verdicts_asked_again(parsed, valid, visible, cast, extra, stage, prompt)
+        if verdicts:  # paragraphs the model gave no verdict for were not looked at (ADR-055)
+            parsed = self._verdicts_asked_again(parsed, valid, payload, stage, prompt)
             looked = valid & ({c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues})
             stats["sent"] = stats.get("sent", 0) + len(valid)
             stats["no_verdict"] = stats.get("no_verdict", 0) + len(valid - looked)
@@ -1527,8 +1585,11 @@ class ContextOrchestrator(Orchestrator):
                               f"{it.problem[:300]}" + (f" → {it.fix[:160]}" if it.fix.strip() else ""),
                               translation_id=tids[it.unit_id])
                 continue
-            if it.unit_id not in valid or it.severity == "low" or not it.problem.strip():
-                continue  # a small slip is not worth a retranslation
+            # a small slip is not worth a retranslation — but beside the Chinese reading, what a reader takes wrongly is
+            # no small slip whatever it was rated: only how it reads and house style are (ADR-124; every fix is checked)
+            slip = it.severity == "low" and (not compared or it.kind in proofread.HOW_IT_READS)
+            if it.unit_id not in valid or slip or not it.problem.strip():
+                continue
             if (it.unit_id, f"review:proofread_{it.kind}") in conflicts:
                 # came back unchanged earlier in this run: the rules pull apart, asking again gives the same text
                 stats["conflict_skipped"] = stats.get("conflict_skipped", 0) + 1

@@ -160,6 +160,12 @@ class ContextConfig(_Strict):
     proofread_passes: int | None = Field(None, ge=1, le=3)
     # each paragraph gets a verdict (what the source says, and whether the translation says it), so none is skipped
     proofread_verdicts: bool = False
+    # ADR-124: the Chinese is first read on its own, by a request that never sees the source, and that reading is then
+    # compared with the source: a model that sees both supplies what the Chinese leaves out and misses what a reader
+    # would take wrongly. Two requests per ``proofread_compare_units`` paragraphs. None: where it was measured (agy:
+    # ``proofread_chinese_first``); a pass on another company's model (``cross_proofread_model``) reads as before
+    proofread_chinese_first: bool | None = None
+    proofread_compare_units: int = Field(16, ge=1)
     read_first: bool = True  # ADR-023: analyse + remember every scene first, then name, then translate
     # ADR-065: with read_first, a scene's analysis and memory update come from one request (prompts/scene_read);
     # off until an A/B shows the quality holds
@@ -505,6 +511,12 @@ def proofread_passes(cfg: Config) -> int:
     if n is not None:
         return n
     return CLAUDE_PROOFREAD_PASSES if cfg.openrouter.provider in ("claude", "codex") else 1
+
+
+def proofread_chinese_first(cfg: Config) -> bool:
+    """Whether proofreading reads the Chinese on its own first (ADR-124): the setting, else on for agy's sessions."""
+    v = cfg.context.proofread_chinese_first
+    return v if v is not None else cfg.openrouter.provider == "agy_agent"
 
 
 READS_LIKE_ANALYSIS = ("scene_read", "speaker_lookback")  # steps that take scene_analyze's model and effort

@@ -16,9 +16,11 @@ from .tasks import TaskQueue
 
 
 def engine_config(workspace: str | Path, *, max_concurrency: int | None = None,
-                  cross_proofread: str | None = None) -> Any:
+                  cross_proofread: str | None = None, chinese_first: bool | None = None) -> Any:
     """NCTE's configuration for an agent run: the workspace and the agent as the only model. The engine's defaults,
-    not an ncte.yaml or .env from wherever the agent happens to be; steps think at medium, the judging ones at high."""
+    not an ncte.yaml or .env from wherever the agent happens to be; steps think at medium, the judging ones at high.
+    ``chinese_first``: proofreading's reading of the Chinese alone (ADR-124), for sessions that do one step each — one
+    long conversation that has read the source would not read the Chinese alone any more."""
     from ..config import Config
 
     cfg = Config()
@@ -35,15 +37,17 @@ def engine_config(workspace: str | Path, *, max_concurrency: int | None = None,
         o.max_concurrency = max(1, max_concurrency)
     o.per_book_budget_usd = 1e9  # nothing is billed through the engine
     cfg.review.cross_proofread_model = cross_proofread or None
+    cfg.context.proofread_chinese_first = chinese_first
     return cfg
 
 
 def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: str | None = None,
           limit: int | None = None, run_id: str | None = None, read_only: bool = False,
-          max_concurrency: int | None = None, cross_proofread: str | None = None,
+          max_concurrency: int | None = None, cross_proofread: str | None = None, chinese_first: bool | None = None,
           stop: threading.Event | None = None, log: Any = None) -> dict[str, Any]:
     """Blocking: run (or resume) a translation with the agent as the model. Returns the run's summary.
-    ``cross_proofread``: a model of another source for one proofreading pass (``codex/…``, ADR-082)."""
+    ``cross_proofread``: a model of another source for one proofreading pass (``codex/…``, ADR-082);
+    ``chinese_first``: as ``engine_config``."""
     from ..cli import with_routes
     from ..library import resolve_book
     from ..translation.context_pipeline import ContextOrchestrator
@@ -54,7 +58,8 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
     queue = TaskQueue(workspace)
     before = queue.state()
     queue.drop_open()
-    cfg = engine_config(workspace, max_concurrency=max_concurrency, cross_proofread=cross_proofread)
+    cfg = engine_config(workspace, max_concurrency=max_concurrency, cross_proofread=cross_proofread,
+                        chinese_first=chinese_first)
     ws = Workspace(cfg)
     say = log or (lambda m: None)
     try:

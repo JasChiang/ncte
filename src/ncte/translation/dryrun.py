@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..config import Config, proofread_passes, reasoning_param, reasoning_setting
+from ..config import Config, proofread_chinese_first, proofread_passes, reasoning_param, reasoning_setting
 from ..epub.units import match_text
 from ..library import Book
 from ..llm.base import LLMClient
@@ -55,7 +55,7 @@ class DryRunPlan:
 
 # What each step's cost follows: the paragraphs it reads, or the whole run (once a book: relations, the second look …;
 # the fix check and the review follow how many fixes the run makes, which grows with the book).
-PER_CHAR_STAGES = ("translate", "scene_analyze", "memory_update", "scene_windows", "proofread", "reader")
+PER_CHAR_STAGES = ("translate", "scene_analyze", "memory_update", "scene_windows", "proofread", "chinese_read", "reader")
 PER_RUN_STAGES = ("verify", "relations", "impressions", "house_style", "terms", "naming", "confirm", "fix_check",
                   "review", "false_friends")
 HIGH_MARGIN = 1.2
@@ -65,7 +65,8 @@ HIGH_MARGIN = 1.2
 # The terms step (ADR-069) has not been run on a whole book yet: its share is a guess from its size (up to 60 terms,
 # three requests of a few thousand characters each, about as much as the house style).
 # The same-form words step (false_friends) has not been run on a whole book yet either: a guess of the same size.
-SAMPLE_SHARE = {"scene_windows": 0.06, "proofread": 0.17, "proofread:high": 0.55, "reader": 0.04, "verify": 0.04,
+# Reading the Chinese alone before proofreading (ADR-124): a guess, about as much as proofreading at medium.
+SAMPLE_SHARE = {"scene_windows": 0.06, "chinese_read": 0.17, "proofread": 0.17, "proofread:high": 0.55, "reader": 0.04, "verify": 0.04,
                 "relations": 0.05, "impressions": 0.01, "house_style": 0.01, "terms": 0.01, "naming": 0.02,
                 "confirm": 0.01, "fix_check": 0.05, "review": 0.01, "false_friends": 0.01}
 UNCALIBRATED_HIGH = 2.0  # a step counted by its sample share may cost this many times as much
@@ -220,6 +221,8 @@ def _full_estimate(cfg: Config, opts: RunOptions, conns: list[sqlite3.Connection
             want["scene_windows"] = chars
         if cfg.context.proofread:
             want["proofread"] = chars * proofread_passes(cfg)  # each pass reads the book again (ADR-066)
+            if proofread_chinese_first(cfg):
+                want["chinese_read"] = want["proofread"]
         if cfg.context.reader_pass:
             want["reader"] = chars
         for st in PER_RUN_STAGES:
@@ -243,7 +246,7 @@ def _full_estimate(cfg: Config, opts: RunOptions, conns: list[sqlite3.Connection
             continue  # in the token model's range
         else:
             share = SAMPLE_SHARE.get(f"{st}:{effort.get(st)}", SAMPLE_SHARE.get(st, 0.0))
-            if st == "proofread":  # a share of one pass (ADR-066)
+            if st in ("proofread", "chinese_read"):  # a share of one pass (ADR-066)
                 share *= proofread_passes(cfg)
             stages[st] = {"usd": round(base_lo * share, 4), "high_usd": round(base_hi * share * UNCALIBRATED_HIGH, 4),
                           "from": "sample share"}
