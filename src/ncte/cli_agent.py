@@ -60,6 +60,8 @@ def agent_agy(
     max_tasks: Annotated[int, typer.Option("--max-tasks", help="Max tasks per Antigravity agent session")] = 12,
     workers: Annotated[int, typer.Option("--workers", min=1, max=6,
                                          help="Concurrent Antigravity agent sessions for parallel stages")] = 2,
+    cross_proofread: Annotated[str | None, typer.Option(
+        "--cross-proofread", help="Model of another source for one proofreading pass, e.g. codex/gpt-6.1-sol")] = None,
     resume: Annotated[bool, typer.Option("--resume", help="Continue the existing run in this workspace")] = False,
 ) -> None:
     """Run NCTE with Antigravity (`agy -p` + MCP) as phase-scoped Translation Agent sessions (ADR-118)."""
@@ -92,6 +94,7 @@ def agent_agy(
             else:
                 result.update(runner.serve(workspace, epub_path, limit=limit_units,
                                            read_only=read_only, max_concurrency=max(2, workers),
+                                           cross_proofread=cross_proofread,
                                            stop=stop, log=typer.echo))
         except BaseException as exc:
             err.append(exc)

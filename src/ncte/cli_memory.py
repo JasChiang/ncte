@@ -1356,6 +1356,8 @@ def official_extract(
         return
     typer.echo(f"official extract ({res['chunks']} chunks): names {res['names_applied']} (rejected {res['names_rejected']}), "
                f"address {res['address_applied']} (rejected {res['address_rejected']}), voice examples {res['voice_examples']}")
+    if res["chunks_left"]:
+        typer.echo(f"{res['chunks_left']} chunks not asked yet: run it again to go on with them")
 
 
 @official_app.command("status")

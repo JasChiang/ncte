@@ -87,7 +87,9 @@ class App:
             if what == "official":
                 from ..analysis.official import official_status
 
-                return official_status(conn, book.id)
+                job = self.runner.extract
+                return {**official_status(conn, book.id),
+                        "extract": dict(job) if job and job["book_id"] == book.id else None}
             if what == "download":
                 return File(manage.exported_file(self.ws.cfg, book))
         raise KeyError(path)
@@ -136,16 +138,9 @@ class App:
             conn, book = self.book(parts[1])
             return manage.export(conn, self.ws.cfg, book)
         if len(parts) == 4 and parts[0] == "book" and parts[2] == "official" and parts[3] == "extract":
-            if self.runner.busy:
-                raise NCTEError("翻譯進行中，完成或暫停後再抽取官方譯名")
-            from ..analysis.official import extract_official_naming, official_status
-
-            conn, book = self.book(parts[1])
             if self.ws.cfg.openrouter.provider == "agy_agent" and self.runner.client != "fake":
                 raise NCTEError("抽取官方譯名請先切換到 API／Claude／Codex 連線方式，或使用 `ncte official extract` 指令")
-            client = self.runner.client_factory(self.ws.cfg)
-            res = extract_official_naming(conn, self.ws.cfg, book, client, log=lambda _: None)
-            return {**res, "status": official_status(conn, book.id)}
+            return self.runner.extract_official(self.ws, parts[1])
         if len(parts) >= 4 and parts[0] == "book":
             conn, book = self.book(parts[1])
             kind, ident = parts[2], parts[3]

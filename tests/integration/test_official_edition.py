@@ -198,6 +198,27 @@ def test_official_alignment_extraction_priority_and_voice_examples(tmp_path: Pat
                         (v1.id,)).fetchone()[:2] == ("凱斗", "user")
     assert got2["names_applied"] == 2  # アステリア & ミナ updated, カイト protected by user origin
 
+    # Stopped part way, it goes on with the paragraphs not asked yet; asked again after it finished, the whole book
+    asked: list[list[str]] = []
+
+    def note_only(payload, _req):
+        asked.append([p["unit_id"] for p in payload["pairs"]])
+        return {"names": [], "address": []}
+
+    llm_note = FakeLLM(models=[cfg.openrouter.model], responders={"official_extract": note_only})
+    seen: list[tuple[int, int]] = []
+    kw = {"log": lambda _: None, "chunk_size": 2, "progress": lambda done, total: seen.append((done, total))}
+    part = extract_official_naming(conn, cfg, v1, llm_note, stop=lambda: len(asked) >= 1, **kw)
+    assert len(asked) == 1 and seen[-1] == (1, 3) and part["chunks_left"] == 2
+    none = extract_official_naming(conn, cfg, v1, llm_note, budget_usd=0.0, **kw)  # the budget is no end either
+    assert len(asked) == 1 and none["chunks_left"] == 2
+    extract_official_naming(conn, cfg, v1, llm_note, **kw)
+    flat = [u for chunk in asked for u in chunk]
+    assert len(flat) == len(set(flat)) == 5 and seen[-1] == (2, 2)
+    asked.clear()
+    extract_official_naming(conn, cfg, v1, llm_note, **kw)
+    assert sum(map(len, asked)) == 5
+
     # Import volume 2 in the SAME series and check that official_examples appear in volume 2's translation context!
     conn2, v2, _ = ws.import_book(ja_v2, series="星辰記", volume=2)
     assert conn2 is conn

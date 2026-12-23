@@ -380,11 +380,16 @@ AGY_AGENT_MODELS = (
 
 def use_agy_agent_models(cfg: Config) -> None:
     """Models for the Antigravity Translation Agent provider (ADR-118): drives unmodified ``agy -p`` with MCP + skill
-    in phase-scoped sessions (never uses raw ``agy/…`` direct proxy routing)."""
+    in phase-scoped sessions (never uses raw ``agy/…`` direct proxy routing). A step set to another source
+    (``codex/…``, ``claude/…``) keeps it: agy does the bulk, another company's model a check (ADR-120)."""
     o = cfg.openrouter
+
+    def keep(m: str | None) -> bool:
+        return _routed(m) and not str(m).startswith("agy/")
+
     o.model = f"agent/{o.agy_agent_model or AGY_AGENT_MODEL}"
-    o.stage_models = {}
-    o.review_model = None
+    o.stage_models = {k: v for k, v in o.stage_models.items() if keep(v)}
+    o.review_model = o.review_model if keep(o.review_model) else None
     o.fallback_models = []
     o.temperature = None
     o.reasoning_effort = o.reasoning_effort or "medium"

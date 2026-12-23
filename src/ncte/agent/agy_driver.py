@@ -13,8 +13,10 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,17 @@ SESSION_TIMEOUT_SECONDS = 900  # 15 minutes per phase-scoped Translation Agent s
 MAX_EMPTY_SESSIONS = 2
 DEFAULT_RETRY_WAITS: tuple[float, ...] = (30.0, 60.0, 120.0)
 QUOTA_FALLBACK_WAIT = 600.0
+# a session without a task for this long no longer counts as the one that will take the next (it may hang); the usual
+# gap between an answer and the next claim, and a session's start, are well under it
+IDLE_SECONDS = 45.0
+
+# what a session may do (ADR-120): answer tasks, and read the two folders its tasks are in. The book's text is in
+# front of the agent, so an instruction hidden in a book must find nothing to work with: no shell, no writing, no web,
+# and none of NCTE's tools that start, stop or write out a book.
+SESSION_TOOLS = ("ncte_next_task", "ncte_submit", "ncte_check_draft", "ncte_status")
+CLOSED_TOOLS = ("ncte_start", "ncte_stop", "ncte_resume", "ncte_export", "ncte_official_import")
+PRIVATE_FOLDERS = ("~/.ssh", "~/.aws", "~/.gnupg", "~/.config", "~/.claude", "~/.codex")
+SKILL = Path(__file__).resolve().parents[3] / "skills" / "ncte-translate" / "SKILL.md"
 
 _PHASE_OF: dict[str, str] = {
     "scene_windows": "read",
@@ -91,6 +104,31 @@ def agy_agent_status() -> dict[str, Any]:
     return {"agy": exe, "mcp": mcp_ok, "ready": bool(exe) and (mcp_ok is not False)}
 
 
+def session_settings(workspace: Path) -> dict[str, Any]:
+    """agy's settings for one session (``--settings``; never saved). A denied rule wins over an allowed one, also over
+    those in the user's own settings; what neither names is refused in headless mode."""
+    root = TaskQueue(workspace).root
+    env_files = dict.fromkeys(str(d / ".env") for d in (Path(__file__).resolve().parents[3], Path.cwd().resolve()))
+    return {
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": [*(f"mcp(ncte/{t})" for t in SESSION_TOOLS),
+                      f"read_file({root / 'rules'})", f"read_file({root / 'work'})"],
+            "deny": ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)",
+                     *(f"mcp(ncte/{t})" for t in CLOSED_TOOLS),
+                     *(f"read_file({f})" for f in env_files),
+                     *(f"read_file({Path(d).expanduser()})" for d in PRIVATE_FOLDERS)],
+        },
+    }
+
+
+def session_args(exe: str, workspace: Path, *, model: str, prompt: str, timeout: int) -> list[str]:
+    root = TaskQueue(workspace).root
+    return [exe, "--model", model, "--sandbox", "--settings", json.dumps(session_settings(workspace), ensure_ascii=False),
+            "--add-dir", str(root / "rules"), "--add-dir", str(root / "work"),
+            "--print-timeout", f"{max(60, timeout)}s", "--output-format", "json", "-p", prompt]
+
+
 def _phase_cap(phase: str, max_tasks: int) -> int:
     if phase == "translate":
         return min(max_tasks, 6)
@@ -136,15 +174,22 @@ def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | 
                     binary: str | None = None, max_tasks: int = MAX_TASKS_PER_SESSION,
                     timeout: int = SESSION_TIMEOUT_SECONDS, stop: threading.Event | None = None,
                     cwd: Path | None = None, worker: str | None = None) -> dict[str, Any]:
-    """Launch ONE unmodified ``agy -p`` Translation Agent session and wait for it (respecting ``stop``)."""
+    """Launch ONE unmodified ``agy -p`` Translation Agent session and wait for it (respecting ``stop``). It runs in an
+    empty folder of its own, never in NCTE's (which holds ``.env``), and may do only what ``session_settings`` allows."""
+    if cwd is None:
+        with tempfile.TemporaryDirectory(prefix="ncte-agy-", ignore_cleanup_errors=True) as tmp:
+            if SKILL.is_file():  # an installed copy may not have it: the prompt says all a session needs
+                folder = Path(tmp) / ".agents" / "skills" / "ncte-translate"
+                folder.mkdir(parents=True)
+                shutil.copyfile(SKILL, folder / "SKILL.md")
+            return run_agy_session(workspace, model=model, phase=phase, scene_id=scene_id, binary=binary,
+                                   max_tasks=max_tasks, timeout=timeout, stop=stop, cwd=Path(tmp), worker=worker)
     exe = binary or agy_binary()
     if not exe:
         raise NCTEError("找不到 agy 指令；請先安裝並登入 Antigravity CLI。")
     prompt = session_prompt(workspace, phase, scene_id=scene_id, max_tasks=max_tasks, worker=worker)
-    args = [exe, "--model", model, "--dangerously-skip-permissions",
-            "--print-timeout", f"{max(60, timeout)}s", "--output-format", "json", "-p", prompt]
-    work_dir = str((cwd or Path.cwd()).resolve())
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=work_dir)
+    args = session_args(exe, workspace, model=model, prompt=prompt, timeout=timeout)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(cwd.resolve()))
     started = time.monotonic()
     while proc.poll() is None:
         if stop is not None and stop.is_set():
@@ -166,7 +211,14 @@ def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | 
     if proc.returncode != 0 and not data.get("error"):
         data["error"] = (err or out or f"agy exited {proc.returncode}").strip()[:500]
         data.setdefault("status", "ERROR")
+    if err and err.strip():  # agy names here a tool it refused for want of permission, and still ends well
+        data["notice"] = err.strip()[-500:]
     return data
+
+
+def _no_answer(res: dict[str, Any]) -> str:
+    said = f"；agy 的訊息：{res['notice'][-300:]}" if res.get("notice") else ""
+    return f"Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）{said}"
 
 
 def _classify_error(res: dict[str, Any]) -> str:
@@ -317,13 +369,14 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                 raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
             empty_runs += 1
             if empty_runs >= MAX_EMPTY_SESSIONS:
-                err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+                err = _no_answer(res)
                 stop.set()
                 raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
         return sessions
 
     lock = threading.Lock()
-    running: dict[str, tuple[threading.Thread, str, str]] = {}  # worker_id -> (thread, phase, reserved_tid)
+    running: dict[str, tuple[threading.Thread, str]] = {}  # worker_id -> (thread, phase)
+    last_busy: dict[str, float] = {}  # worker_id -> when it was last seen with a task (or started)
     done_results: list[tuple[str, str, int, dict[str, Any]]] = []
     fatal_err: NCTEError | None = None
     pause_until = 0.0
@@ -386,7 +439,7 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                 if not running:
                     empty_runs += 1
                     if empty_runs >= MAX_EMPTY_SESSIONS:
-                        err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+                        err = _no_answer(res)
                         fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
                         stop.set()
                         break
@@ -398,10 +451,15 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                 if sleep_fn is not None:
                     pause_until = 0.0
                 continue
+            # a session of the phase with nothing in hand takes the next task itself: another is started only for tasks
+            # beyond those (steps that ask one question at a time stay in one session)
+            for wid in running.keys() & q.claim_owners():
+                last_busy[wid] = now_mono
             if len(running) < workers:
-                reserved = {rt for _, _, rt in running.values()}
-                unclaimed = [tid for tid in q.open_unclaimed() if tid not in reserved]
-                for tid in unclaimed:
+                holding = q.claim_owners()
+                idle = Counter(ph for w, (_, ph) in running.items()
+                               if w not in holding and now_mono - last_busy[w] < IDLE_SECONDS)
+                for tid in q.open_unclaimed():
                     if len(running) >= workers:
                         break
                     try:
@@ -409,6 +467,9 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                     except (OSError, ValueError):
                         continue
                     phase = phase_of(cand.stage)
+                    if idle[phase] > 0:
+                        idle[phase] -= 1
+                        continue
                     worker_seq += 1
                     wid = f"w{(worker_seq - 1) % workers + 1}"
                     while wid in running:
@@ -417,11 +478,12 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                     scope = f"「{_PHASE_LABEL.get(phase, phase)}」"
                     log(f"Antigravity Translation Agent（{model}）[{wid}]：啟動{scope}工作對話…")
                     t = threading.Thread(target=_worker_body, args=(wid, phase), daemon=True, name=f"ncte-agy-{wid}")
-                    running[wid] = (t, phase, tid)
+                    running[wid] = (t, phase)
+                    last_busy[wid] = now_mono
                     t.start()
             time.sleep(0.2)
     finally:
-        for wid, (t, _, _) in list(running.items()):
+        for wid, (t, _) in list(running.items()):
             t.join(timeout=10.0)
             q.release_claims(owner=wid)
         with lock:

@@ -260,7 +260,18 @@ async function overviewView(id) {
   await runCard(id, o);
   await officialCard(id);
 }
+// how far taking the official names is, or how it ended
+function offExtractText(x) {
+  if (!x) return "";
+  if (x.running) return ` 抽取官方譯名中：${x.done} / ${x.total || "…"}（可以離開這一頁，會繼續做）`;
+  if (x.error) return " 抽取失敗：" + esc(x.error);
+  const n = x.result ? `寫入譯名 ${x.result.names_applied} 筆、稱呼 ${x.result.address_applied} 筆` : "";
+  const left = x.result ? x.result.chunks_left : 0;
+  return left ? ` 還有 ${left} 批沒問到（${x.stopped ? "已停止" : "達到預算上限"}），${n}；再按一次會從停下的地方接著做` : ` 完成：${n}`;
+}
+let offPoll = null;
 async function officialCard(id) {
+  clearTimeout(offPoll);
   const box = $("#officialcard"); if (!box) return;
   let st;
   try { st = await api(`book/${id}/official`); } catch { return; }
@@ -270,7 +281,8 @@ async function officialCard(id) {
       : "尚未對齊官方中文版。先用「只讀建立系列記憶」讀完這集日文原書，再上傳同集官方繁中 EPUB 進行對齊。"}</p>
     <p class="small"><label class="btn">上傳並對齊官方繁中 EPUB<input type="file" id="offFile" accept=".epub" hidden></label>
       ${st.aligned ? ` <button class="btn" id="offExtract">從對齊段落抽取官方譯名與稱呼</button>` : ""}
-      <span id="offMsg" class="muted"></span></p>
+      <span id="offMsg" class="muted">${offExtractText(st.extract)}</span>
+      ${st.extract && st.extract.running ? `<button class="btn" id="offStop">停止</button>` : ""}</p>
     <p class="small muted">優先序：人工修改 &gt; 官方中文版 &gt; 模型自動定名。兩邊逐字出現才會寫入。</p></details>`;
   const f = $("#offFile");
   if (f) f.onchange = async () => {
@@ -289,14 +301,16 @@ async function officialCard(id) {
     } catch (e) { msg.textContent = " 對齊失敗：" + e.message; }
   };
   const ex = $("#offExtract");
-  if (ex) ex.onclick = async () => {
-    const msg = $("#offMsg"); msg.textContent = " 抽取官方譯名中…";
-    try {
-      const data = await api(`book/${id}/official/extract`, {});
-      toast(`寫入譯名 ${data.names_applied} 筆、稱呼 ${data.address_applied} 筆`);
-      officialCard(id);
-    } catch (e) { msg.textContent = " 抽取失敗：" + e.message; }
-  };
+  if (ex) {
+    ex.disabled = !!(st.extract && st.extract.running);
+    ex.onclick = async () => {
+      try { await api(`book/${id}/official/extract`, {}); officialCard(id); }
+      catch (e) { $("#offMsg").textContent = " 抽取失敗：" + e.message; }
+    };
+  }
+  const halt = $("#offStop");
+  if (halt) halt.onclick = async () => { await api("run/pause", {}); toast("會在目前這個請求完成後停止"); };
+  if (st.extract && st.extract.running) offPoll = setTimeout(() => officialCard(id), 3000);
 }
 async function runCard(id, o) {
   clearTimeout(poll);
@@ -352,6 +366,7 @@ async function runCard(id, o) {
       ${bars}<div style="margin-top:10px">${action} ${exportBtns}</div>`;
   }
   if (p.elsewhere && (!r || r.status !== "running_elsewhere")) body += `<p class="muted small">${esc(p.elsewhere.source)}正在翻譯同系列的另一本，同一個系列一次只能翻一本。</p>`;
+  else if (p.extracting) body += `<p class="muted small">正在抽取官方譯名，完成或停止後才能開始翻譯。</p>`;
   else if (p.other_busy && !p.elsewhere) body += `<p class="muted small">另一本書正在翻譯，同時只能翻一本。</p>`;
   card.innerHTML = body;
   const on = (sel, fn) => { const b = card.querySelector(sel); if (b) b.onclick = fn; };

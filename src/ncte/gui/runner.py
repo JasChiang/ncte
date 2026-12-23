@@ -53,6 +53,7 @@ class Runner:
         self.book_id: str | None = None
         self.error: str | None = None
         self.log: deque[str] = deque(maxlen=200)
+        self.extract: dict[str, Any] | None = None  # the official names being taken, or the last time they were
 
     @property
     def busy(self) -> bool:
@@ -81,8 +82,9 @@ class Runner:
         if self.cfg.openrouter.provider == "agy_agent":
             from ..agent.client import AgentClient
             from ..agent.tasks import TaskQueue
+            from ..cli import with_routes
 
-            est_client: Any = AgentClient(TaskQueue(ws.root), model_id=self.cfg.openrouter.model)
+            est_client: Any = with_routes(self.cfg, AgentClient(TaskQueue(ws.root), model_id=self.cfg.openrouter.model))
         else:
             est_client = self.client_factory(self.cfg)
         plan = dry_run(conn, self.cfg, book, self.options(self.cfg.openrouter.per_book_budget_usd),
@@ -126,6 +128,43 @@ class Runner:
             self._launch(run_id, row["book_id"])
             return run_id
 
+    def extract_official(self, ws: Any, ref: str) -> dict[str, Any]:
+        """Takes the official names from the aligned paragraphs in the background: a whole book is some sixty requests
+        (and may wait for a plan's limit), so the page is told how far it is and can stop it (``pause``)."""
+        with self.lock:
+            if self.busy:
+                raise NCTEError("翻譯進行中，完成或暫停後再抽取官方譯名")
+            conn, book = ws.open_book(ref)
+            _not_elsewhere(conn)
+            stop = threading.Event()
+            self.run_id, self.book_id, self.error, self.orch, self._stop = None, book.id, None, None, stop
+            self.log.clear()
+            self.extract = {"book_id": book.id, "running": True, "stopped": False, "done": 0, "total": 0,
+                            "result": None, "error": None}
+            self.thread = threading.Thread(target=self._extract, args=(book.id, self.extract, stop), daemon=True,
+                                           name=f"ncte-official-{book.id}")
+            self.thread.start()
+            return dict(self.extract)
+
+    def _extract(self, book_id: str, state: dict[str, Any], stop: threading.Event) -> None:
+        from ..analysis.official import extract_official_naming
+        from ..workspace import Workspace
+
+        ws = Workspace(self.cfg)
+        try:
+            conn, book = ws.open_book(book_id)
+            state["result"] = extract_official_naming(
+                conn, self.cfg, book, self.make_client(self.cfg), log=self.log.append, stop=stop.is_set,
+                progress=lambda done, total: state.update(done=done, total=total))
+        except Exception as exc:  # shown on the page
+            from ..config import get_api_key, redact
+
+            state["error"] = redact(f"{type(exc).__name__}: {exc}", get_api_key())
+        finally:
+            state["running"], state["stopped"] = False, stop.is_set()
+            self._stop = None
+            ws.close()
+
     def pause(self) -> bool:
         """Stops after the request in flight (scenes and batches are never cut in half)."""
         if self.busy and (self.orch is not None or self._stop is not None):
@@ -162,11 +201,14 @@ class Runner:
                 from ..agent import agy_driver
                 from ..agent.client import AgentClient
                 from ..agent.tasks import TaskQueue
+                from ..cli import with_routes
 
                 stop_ev = threading.Event()
                 self._stop = stop_ev
                 queue = TaskQueue(ws.root)
-                client: Any = AgentClient(queue, model_id=cfg.openrouter.model, stop=stop_ev.is_set)
+                queue.drop_open()
+                client: Any = with_routes(cfg, AgentClient(queue, model_id=cfg.openrouter.model, stop=stop_ev.is_set),
+                                          self.log.append)
                 session_fn = self.agy_session_fn or agy_driver.run_agy_session
 
                 def drive() -> None:
@@ -210,11 +252,14 @@ class Runner:
         # the latest run that translates (a review-only or gender-scan pass is not "the translation")
         row = conn.execute("SELECT r.* FROM runs r WHERE r.book_id=? AND EXISTS (SELECT 1 FROM jobs j WHERE j.run_id=r.id "
                            "AND j.stage='translate') ORDER BY r.started_at DESC LIMIT 1", (book_id,)).fetchone() or \
-            conn.execute("SELECT * FROM runs WHERE book_id=? ORDER BY started_at DESC LIMIT 1", (book_id,)).fetchone()
+            conn.execute("SELECT * FROM runs WHERE book_id=? AND mode!='official_extract' ORDER BY started_at DESC LIMIT 1",
+                         (book_id,)).fetchone()
         if self.busy and self.book_id == book_id and self.run_id:  # whatever is running now is what the page shows
             row = conn.execute("SELECT * FROM runs WHERE id=?", (self.run_id,)).fetchone() or row
         if row is None:
-            return {"run": None, "busy": self.busy and self.book_id == book_id, "other_busy": self.busy}
+            extracting = bool(self.extract and self.extract["running"])
+            return {"run": None, "busy": self.busy and self.book_id == book_id and not extracting,
+                    "other_busy": self.busy and not extracting, "extracting": extracting}
         live = self.busy and self.run_id == row["id"]
         status = row["status"]
         elsewhere = None
@@ -259,12 +304,13 @@ class Runner:
         # items whose request failed in a step after reading (or the same-form words): continuing asks only them (ADR-102)
         unasked = sum(len(json.loads(r[0] or "{}").get("unasked_ids") or []) for r in conn.execute(
             "SELECT checkpoint_json FROM jobs WHERE run_id=? AND status='partial' AND stage!='proofread'", (row["id"],)))
+        extracting = bool(self.extract and self.extract["running"])
         return {"run": {"id": row["id"], "status": status, "budget_usd": row["budget_usd"], "spent_usd": round(spent, 4),
                         "left_usd": left, "model": row["model"], "started_at": row["started_at"], "provider": provider,
                         "read_only": bool(run_opts.get("read_only")),
                         "plan_usd": round(run_plan_usd(conn, [row["id"]]), 2), "unanswered": unanswered, "unasked": unasked},
-                "stages": stages, "busy": live, "other_busy": (self.busy and not live) or elsewhere is not None,
-                "elsewhere": elsewhere,
+                "stages": stages, "busy": live, "other_busy": (self.busy and not live and not extracting) or elsewhere is not None,
+                "extracting": extracting, "elsewhere": elsewhere,
                 "log": list(self.log)[-8:] if live or self.run_id == row["id"] else [],
                 "error": self.error if self.run_id == row["id"] else None}
 

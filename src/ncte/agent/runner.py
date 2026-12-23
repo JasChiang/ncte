@@ -15,7 +15,8 @@ from .client import MODEL_ID, AgentClient
 from .tasks import TaskQueue
 
 
-def engine_config(workspace: str | Path, *, max_concurrency: int | None = None) -> Any:
+def engine_config(workspace: str | Path, *, max_concurrency: int | None = None,
+                  cross_proofread: str | None = None) -> Any:
     """NCTE's configuration for an agent run: the workspace and the agent as the only model. The engine's defaults,
     not an ncte.yaml or .env from wherever the agent happens to be; steps think at medium, the judging ones at high."""
     from ..config import Config
@@ -33,21 +34,25 @@ def engine_config(workspace: str | Path, *, max_concurrency: int | None = None) 
     if max_concurrency is not None:
         o.max_concurrency = max(1, max_concurrency)
     o.per_book_budget_usd = 1e9  # nothing is billed through the engine
+    cfg.review.cross_proofread_model = cross_proofread or None
     return cfg
 
 
 def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: str | None = None,
           limit: int | None = None, run_id: str | None = None, read_only: bool = False,
-          max_concurrency: int | None = None,
+          max_concurrency: int | None = None, cross_proofread: str | None = None,
           stop: threading.Event | None = None, log: Any = None) -> dict[str, Any]:
-    """Blocking: run (or resume) a translation with the agent as the model. Returns the run's summary."""
+    """Blocking: run (or resume) a translation with the agent as the model. Returns the run's summary.
+    ``cross_proofread``: a model of another source for one proofreading pass (``codex/…``, ADR-082)."""
+    from ..cli import with_routes
     from ..library import resolve_book
     from ..translation.context_pipeline import ContextOrchestrator
     from ..translation.orchestrator import RunOptions, create_run, load_run
     from ..workspace import Workspace
 
     queue = TaskQueue(workspace)
-    cfg = engine_config(workspace, max_concurrency=max_concurrency)
+    queue.drop_open()
+    cfg = engine_config(workspace, max_concurrency=max_concurrency, cross_proofread=cross_proofread)
     ws = Workspace(cfg)
     say = log or (lambda m: None)
     try:
@@ -70,7 +75,8 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
             run_id = create_run(conn, cfg, book, opts)
         queue.set_state(run_id=run_id, book_id=book.id, title=book.title, status="running", pid=os.getpid(),
                         workspace=str(Path(workspace).expanduser().resolve()), limit=limit, error=None)
-        client = AgentClient(queue, model_id=cfg.openrouter.model, stop=(stop.is_set if stop else None))
+        client = with_routes(cfg, AgentClient(queue, model_id=cfg.openrouter.model,
+                                              stop=(stop.is_set if stop else None)), say)
         orch = ContextOrchestrator(conn, cfg, client, book, run_id, opts, log=say)
         summary = orch.run()
         queue.set_state(status=summary.status, pid=None)

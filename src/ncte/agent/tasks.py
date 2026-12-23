@@ -160,6 +160,7 @@ class TaskQueue:
         _write(self.root / "tasks" / f"{tid}.json", json.dumps(
             {"id": tid, "stage": stage, "model": model, "instructions": system, "input": user, "schema": schema,
              "id_codes": id_codes, "created": time.time(), "effort": effort, "scene_id": scene_id,
+             "pid": os.getpid(),
              "rules_file": str(rules_path), "input_file": str(input_path),
              "schema_file": str(schema_path) if schema_path else None}, ensure_ascii=False))
         return tid
@@ -206,6 +207,38 @@ class TaskQueue:
         """Open tasks not currently held by an active claim."""
         now = time.time() if now is None else now
         return [tid for tid in self.open_tasks() if not self._is_claimed(tid, now)]
+
+    def claim_owners(self, *, now: float | None = None) -> set[str]:
+        """Who is answering an open task at the moment."""
+        now = time.time() if now is None else now
+        return {_claim_info(self.root / "claims" / tid)[1] for tid in self.open_tasks() if self._is_claimed(tid, now)}
+
+    def drop_open(self) -> int:
+        """Remove the unanswered tasks nobody waits for any more. For the start of a run: only the process that asked
+        waits for an answer, so what a stopped one left open (maybe of another book: the page's books share one queue)
+        would be answered for nobody. A task of another process still running stays. The ids stay taken."""
+        left = [tid for tid in self.open_tasks() if not self._awaited(tid)]
+        for tid in left:
+            for p in (self.root / "tasks" / f"{tid}.json", self.root / "claims" / tid,
+                      self.root / "work" / f"{tid}.input.json", self.root / "work" / f"{tid}.schema.json"):
+                p.unlink(missing_ok=True)
+        return len(left)
+
+    def _awaited(self, tid: str) -> bool:
+        """Whether another process that is still running asked this."""
+        try:
+            pid = int(json.loads((self.root / "tasks" / f"{tid}.json").read_text(encoding="utf-8")).get("pid") or 0)
+        except (OSError, ValueError):
+            return False
+        if pid in (0, os.getpid()):
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:  # running, but another user's
+            return True
+        return True
 
     def release_claims(self, *, owner: str | None = None) -> int:
         """Delete claim files for open tasks (all, or only those owned by ``owner``)."""

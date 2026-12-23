@@ -336,10 +336,28 @@ def apply_official_extract(conn: sqlite3.Connection, book_id: str, out: Official
     return stats
 
 
+def _asked_before_stopping(conn: sqlite3.Connection, book_id: str, since: str) -> set[str]:
+    """The paragraphs already asked, when the last time was stopped part way (those since the last one that finished,
+    for this alignment); empty when it finished: asked again, the whole book is meant."""
+    done: set[str] = set()
+    for run_id, status in conn.execute(
+            "SELECT id, status FROM runs r WHERE book_id=? AND started_at>=? AND EXISTS (SELECT 1 FROM llm_requests q "
+            "WHERE q.run_id=r.id AND q.stage='official_extract') ORDER BY started_at DESC, rowid DESC", (book_id, since)):
+        if status == "completed":
+            break
+        for (ids,) in conn.execute("SELECT unit_ids_json FROM llm_requests WHERE run_id=? AND stage='official_extract' "
+                                   "AND status='succeeded'", (run_id,)):
+            done.update(json.loads(ids or "[]"))
+    return done
+
+
 def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, client: LLMClient, *,
                             model: str | None = None, budget_usd: float = 2.0, chunk_size: int = 50,
-                            log: Any = print) -> dict[str, int]:
-    """Ask the LLM to extract official names, address terms and self-reference forms from aligned JA/ZH pairs."""
+                            log: Any = print, progress: Any = None, stop: Any = None) -> dict[str, int]:
+    """Ask the LLM to extract official names, address terms and self-reference forms from aligned JA/ZH pairs.
+    ``progress(done, total)`` is told after each request; ``stop()`` returning true, or the budget, ends it before the
+    next one, with what was found so far kept (``chunks_left`` says how many were not asked). Asked again after that,
+    it goes on with the paragraphs not asked yet."""
     import threading
 
     from ..llm.base import MODEL_PARAMS
@@ -358,13 +376,15 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
     if not rows:
         raise NCTEError("official_alignments is empty for this book")
 
+    asked = _asked_before_stopping(conn, book.id, ed["created_at"])
+    rows = [r for r in rows if r["unit_id"] not in asked]
     use_model = model or cfg.openrouter.model
     pricing, _ = resolve_pricing(conn, client, use_model, log=log)
     MODEL_PARAMS[use_model] = set(pricing.supported_parameters)
     prompt = load_prompt("official_extract")
     chars, _ = _char_lookup(conn, book.id)
 
-    opts = RunOptions(mode="context", model=use_model, budget_usd=budget_usd,
+    opts = RunOptions(mode="official_extract", model=use_model, budget_usd=budget_usd,
                       client="fake" if client.name == "fake" else cfg.openrouter.provider, read_only=True)
     run_id = create_run(conn, cfg, book, opts)
     recorder = DbRecorder(conn, threading.RLock(), run_id, book.id, pricing, reuse=False)
@@ -381,12 +401,22 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
         })
 
     totals = {"chunks": 0, "names_applied": 0, "names_rejected": 0, "address_applied": 0,
-              "address_rejected": 0, "voice_examples": 0}
+              "address_rejected": 0, "voice_examples": 0, "chunks_left": 0}
     mode: StructuredMode = cast(StructuredMode, pricing.structured_mode)
-    for start in range(0, len(rows), max(1, chunk_size)):
+    starts = range(0, len(rows), max(1, chunk_size))
+    status = "interrupted"  # until it has asked everything: also when a request fails, and the next time goes on
+    with Transaction(conn):
+        conn.execute("UPDATE runs SET status=? WHERE id=?", (status, run_id))
+    for n_done, start in enumerate(starts):
+        if progress is not None:
+            progress(n_done, len(starts))
+        if stop is not None and stop():
+            totals["chunks_left"] = len(starts) - n_done
+            break
         spent, _ = run_spent(conn, run_id)
         if spent >= budget_usd:
             log(f"official extract stopped at budget ${budget_usd:.2f}")
+            totals["chunks_left"], status = len(starts) - n_done, "budget_exhausted"
             break
         chunk = rows[start:start + chunk_size]
         pair_map = {r["unit_id"]: (int(r["ordinal"]), r["ja_text"], r["zh_text"]) for r in chunk}
@@ -416,7 +446,10 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
 
     with Transaction(conn):
         totals["voice_examples"] = refresh_official_voice_examples(conn, book.id)
-        conn.execute("UPDATE runs SET status='completed', finished_at=? WHERE id=?", (utcnow(), run_id))
+        conn.execute("UPDATE runs SET status=?, finished_at=? WHERE id=?",
+                     (status if totals["chunks_left"] else "completed", utcnow(), run_id))
+    if progress is not None and not totals["chunks_left"]:
+        progress(len(starts), len(starts))
     return totals
 
 

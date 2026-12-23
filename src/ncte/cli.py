@@ -93,7 +93,7 @@ def make_client(cfg: Config, *, fake: bool = False, need_key: bool = True,
 
     if agy_selected(cfg):  # ADR-105: the agy source is never built; a new run and a resumed one stop here alike
         raise NCTEError(AGY_DISABLED)
-    return _with_routes(cfg, _primary_client(cfg, need_key=need_key, log=log), log=log)
+    return with_routes(cfg, _primary_client(cfg, need_key=need_key, log=log), log=log)
 
 
 def _claude_client(cfg: Config, log: Callable[[str], None] | None = None) -> Any:
@@ -160,7 +160,7 @@ def _primary_client(cfg: Config, *, need_key: bool, log: Callable[[str], None] |
                             app_title=o.app_title)
 
 
-def _with_routes(cfg: Config, primary: Any, log: Callable[[str], None] | None = None) -> Any:
+def with_routes(cfg: Config, primary: Any, log: Callable[[str], None] | None = None) -> Any:
     """A step model on another source (``claude/…`` on a local run, ``local/…`` or ``codex/…`` on a Claude run) gets
     its own client; the run's source stays the primary."""
     from .llm.routing import RoutingClient
