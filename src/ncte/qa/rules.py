@@ -28,6 +28,11 @@ _KATA_LETTER_NO_TSU = "\u30a1-\u30c2\u30c4-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff6
 _KATA_LONG = "\u30fc\uff70"
 _KATA_LETTER_RE = re.compile(f"[{_KATA_LETTER}]")
 _KATA_END_RE = re.compile(f"[{_KATA_LETTER}{_KATA_LONG}]")
+# a name called out draws its last vowel (「カイルゥゥゥッ！」「アリスゥ～」): the letters each vowel is drawn with. One small
+# vowel alone is not a call (「マリィ」 is a name of its own)
+_KATA_VOWELS = {v: rows for v, rows in (("ァア", "アカガサザタダナハバパマヤャラワヮヵ"), ("ィイ", "イキギシジチヂニヒビピミリヰ"),
+                                        ("ゥウ", "ウクグスズツヅヌフブプムユュルヴ"), ("ェエ", "エケゲセゼテデネヘベペメレヱヶ"),
+                                        ("ォオ", "オコゴソゾトドノホボポモヨョロヲ"))}
 SMALL_KANA_RE = re.compile("[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]")
 RUBY_LEAK_RE = re.compile(r"《[぀-ヿ]+》")
 NUM_RE = re.compile(r"\d+")
@@ -80,12 +85,15 @@ def term_in_text(term: str, text: str) -> bool:
     Middle dots (「・」) separate words (「クリス・ヴァイス」 matches 「クリス」), and a trailing prolonged mark
     or small tsu not followed by katakana (「クリスー！」「クリスッ！」「クリスーッ！」) still counts as the
     name; a prolonged mark before the term or continuing into more katakana (「スタークリス」「アリーナス」
-    「キッド」「クリスッス」) belongs to the longer word.
+    「キッド」「クリスッス」) belongs to the longer word. So does a last vowel drawn out (「カイルゥゥゥッ！」「アリスゥ～」).
     """
     if not term or term not in text:
         return False
     left = f"(?<![{_KATA_LETTER}{_KATA_LONG}])" if _KATA_LETTER_RE.fullmatch(term[0]) else ""
-    right = (f"(?![{_KATA_LETTER_NO_TSU}]|[{_KATA_LONG}{_KATA_SMALL_TSU}]+[{_KATA_LETTER_NO_TSU}])"
+    last = term.rstrip(_KATA_LONG)[-1:]
+    drawn = next((f"(?:[{v}]{{2,}}|{v[0]}(?=[{_KATA_LONG}{_KATA_SMALL_TSU}～〜]))?" for v, row in _KATA_VOWELS.items()
+                  if last and last in v + row), "")
+    right = (f"{drawn}(?![{_KATA_LETTER_NO_TSU}]|[{_KATA_LONG}{_KATA_SMALL_TSU}]+[{_KATA_LETTER_NO_TSU}])"
              if _KATA_END_RE.fullmatch(term[-1]) else "")
     if not left and not right:
         return True

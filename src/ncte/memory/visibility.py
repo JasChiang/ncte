@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ..series import Pos, pos, scope_clause, volume_of, volumes
+from ..series import SERIES_SCOPE, Pos, pos, scope_clause, volume_of, volumes
 
 
 def _p(row: Any, vols: dict[str, float], book_col: str, ord_col: str) -> Pos:
@@ -204,7 +204,8 @@ def character_view(conn: sqlite3.Connection, book_id: str, c: Any, upto: int,
     if head == c["canonical_name"]:
         zh = c["display_name_zh"]
     else:
-        g = conn.execute("SELECT target_term FROM glossary WHERE source_term=? LIMIT 1", (head,)).fetchone()
+        g = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? LIMIT 1",
+                         (book_id, head)).fetchone()
         zh = g[0] if g else None
     from .repository import gender_basis, gender_view
 

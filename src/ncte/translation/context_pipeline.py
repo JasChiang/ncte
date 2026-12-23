@@ -2075,9 +2075,14 @@ class ContextOrchestrator(Orchestrator):
         if "style" in ctx:  # voice notes also for characters present in the scene but not named in the batch
             from ..memory.style import load_style, style_payload
 
-            names = [n for c in mem.get("characters", []) for n in (c["name_ja"], c.get("name_zh") or "")]
+            here = {c["character_id"]: c for c in mem.get("characters", [])}
             with self.lock:
                 style = load_style(self.conn, self.book.id)
+                cards = {r[0]: r[1] for r in self.conn.execute("SELECT id, canonical_name FROM characters WHERE id IN "
+                                                               f"({','.join('?' * len(here))})", list(here))}
+            # a note is kept under the card's name and given under the one known here; a person may keep one by the Chinese
+            names = {n: n for c in here.values() for n in (c["name_ja"], c.get("name_zh") or "") if n in style.voices}
+            names |= {c["name_ja"]: cards[cid] for cid, c in here.items() if cards.get(cid) in style.voices}
             ctx["style"] = style_payload(style, " ".join(r["plain_text"] for r in batch.rows), names) or ctx["style"]
         return ctx
 

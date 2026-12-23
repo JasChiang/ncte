@@ -170,7 +170,7 @@ def head(conn: sqlite3.Connection, book_id: str, after: int, n: int = BEFORE_UNI
 def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> list[dict[str, str]]:
     """The people who speak in this stretch (and anyone named in it): name, gender, way of speaking."""
     from ..memory.style import load_style
-    from ..memory.visibility import character_view
+    from ..memory.visibility import character_view, visible_characters
 
     ids = {x for p in part for x in p.get("_who", [])}
     text = "".join(p["ja"] for p in part)
@@ -181,8 +181,10 @@ def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> 
 
     said = readings_of(conn, book_id)
 
-    for c in conn.execute("SELECT c.*, g.gender FROM characters c LEFT JOIN character_gender g ON g.character_id=c.id "
-                          "WHERE c.book_id=?", (book_id,)):
+    # everyone the story has shown by the end of the stretch, an earlier volume's people too: someone who came back is
+    # judged with the gender and way of speaking read there (ADR-121)
+    end = max((p["_at"] for p in part if "_at" in p), default=(1 << 62) - 1)
+    for c in visible_characters(conn, book_id, end):
         forms = [c["canonical_name"], *json.loads(c["aliases_json"] or "[]")]
         if c["id"] not in ids and not any(f and len(f) >= 2 and f in text for f in forms):
             continue
@@ -206,7 +208,9 @@ def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> 
             item["habits"] = habits[c["canonical_name"]]
         item["_id"] = c["id"]
         out.append(item)
-    out = out[:30]
+    if len(out) > 30:  # who speaks here before who is only named
+        out.sort(key=lambda it: it["_id"] not in ids)
+        out = out[:30]
     # how the people of this stretch are related, as read by where it begins: a kin word's side or age in Chinese
     # (爺爺 or 外公) is judged against what the reading recorded, not guessed (ADR-094)
     if start is not None:
@@ -268,7 +272,8 @@ def notes(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]], be
     out.update(renderings(conn, book_id, part, glossary=glossary, volume=volume, revealed=revealed, compact=compact))
     names = visible_names(conn, book_id, end)
     ids = {x for p in part for x in p.get("_who", [])}
-    if style := style_payload(load_style(conn, book_id), text, [names[x] for x in ids if x in names]):
+    if style := style_payload(load_style(conn, book_id), text,  # (each speaker's own habits go with their card)
+                              {names[x]: names[x] for x in ids if x in names}):
         out["style"] = style
     if definitions:
         from ..memory.terms import definitions_for

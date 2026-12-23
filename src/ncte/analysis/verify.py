@@ -22,6 +22,7 @@ from ..llm.schemas import VerifyOutput
 from ..memory import repository as repo
 from ..memory.db import utcnow
 from ..memory.visibility import shared_names, tell_apart
+from ..series import SERIES_SCOPE, volumes
 
 CONTEXT_UNITS = 4  # paragraphs before and after a disputed line
 AROUND_CHARS = 200  # a paragraph around it: its opening
@@ -39,8 +40,6 @@ SHOWN = "(translatable=1 OR kind='text')"
 
 def _names(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
     from ..memory.visibility import first_seen
-    from ..series import SERIES_SCOPE
-
     rows = {r["id"]: r for r in conn.execute(f"SELECT * FROM characters WHERE {SERIES_SCOPE}", (book_id,))}
     names = {cid: r["canonical_name"] + (f"（{r['display_name_zh']}）" if r["display_name_zh"] else "")
              + (f"〔{w or repo.OTHER_PERSON}〕" if (w := repo.period_of(r)) is not None else "")  # another time (ADR-103)
@@ -116,9 +115,9 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
         if situation and (at := _situation(conn, book_id, u["scene_id"], u["unit_id"])):
             item["situation"] = at  # how the reading pictured the scene at the line (ADR-104)
         items.append(item)
-    for g in conn.execute("SELECT g.* FROM character_gender g JOIN characters c ON c.id=g.character_id WHERE "
-                          "c.book_id=? AND g.certainty='inferred' AND g.origin='llm' AND g.gender IN ('female','male')",
-                          (book_id,)):
+    # read in this volume (its evidence is here), of someone who came back from an earlier one too (ADR-121)
+    for g in conn.execute("SELECT * FROM character_gender WHERE book_id=? AND certainty='inferred' AND origin='llm' AND "
+                          "gender IN ('female','male')", (book_id,)):
         c = conn.execute("SELECT * FROM characters WHERE id=?", (g["character_id"],)).fetchone()
         forms = [c["canonical_name"], *json.loads(c["aliases_json"] or "[]")]
         hits = [r for r in conn.execute("SELECT ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 "
@@ -132,9 +131,10 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     for link in conn.execute("SELECT * FROM entity_links WHERE book_id=? AND origin='scene_analysis' AND "
                              "status='accepted' AND form_type='official'", (book_id,)):
         # the card the reveal named: the one a name finds, else one of another time named so (never a card known
-        # only by other cards' words)
-        c = conn.execute("SELECT * FROM characters WHERE book_id=? AND canonical_name=? AND (label='' OR period IS NOT "
-                         "NULL) ORDER BY period IS NOT NULL LIMIT 1", (book_id, link["target_term"])).fetchone()
+        # only by other cards' words); a card of an earlier volume named here is that volume's card (ADR-121)
+        c = conn.execute(f"SELECT * FROM characters WHERE {SERIES_SCOPE} AND canonical_name=? AND (label='' OR period IS "
+                         "NOT NULL) ORDER BY period IS NOT NULL, book_id!=? LIMIT 1",
+                         (book_id, link["target_term"], book_id)).fetchone()
         if c is None:
             continue
         # the new name and its own aliases were linked at the reveal; the rest came from the merged description
@@ -224,8 +224,6 @@ def identity_items(conn: sqlite3.Connection, book_id: str, names: dict[str, str]
     name or only a description is the model's call (the glossary keeps 「村長」「跟班」 as character names too), so every
     card with lines or relations is asked: groups first, then the cards known by the fewest name forms and lines
     (ADR-046)."""
-    from ..series import SERIES_SCOPE
-
     rows = conn.execute(
         "SELECT c.*, (SELECT COUNT(*) FROM utterances u WHERE u.speaker_id_nullable=c.id) n, "
         "(SELECT COUNT(*) FROM relation_notes r WHERE r.a_id=c.id OR r.b_id=c.id) "
@@ -292,8 +290,6 @@ def _linked_at(conn: sqlite3.Connection, c: sqlite3.Row, others: list[sqlite3.Ro
                codes: dict[str, str]) -> list[dict[str, str]]:
     """The paragraphs where the reading linked this card's name to a candidate's (a link of two cards' names is asked,
     not merged; ADR-108): what the link rested on, around it."""
-    from ..series import SERIES_SCOPE
-
     names = [o["canonical_name"] for o in others]
     if not names:
         return []
@@ -497,9 +493,16 @@ def narrator_items(conn: sqlite3.Connection, book_id: str, names: dict[str, str]
     """Each unnamed first-person narrator card, with what reading gathered about them, against the named characters:
     is the narrator one of them (named later, or never tied while reading)? (ADR-045)"""
     out = []
-    named = [r for r in conn.execute(
-        "SELECT c.id, COUNT(u.id) n FROM characters c LEFT JOIN utterances u ON u.speaker_id_nullable=c.id WHERE "
-        "c.book_id=? AND c.is_narrator=0 GROUP BY c.id ORDER BY n DESC LIMIT 15", (book_id,))]
+    # an earlier volume's people too: its narrator first (a series is often told by the same person), then who speaks
+    # most in this volume (ADR-121)
+    vols = volumes(conn)
+    here = vols.get(book_id, 1.0)
+    named = sorted((r for r in conn.execute(
+        "SELECT c.id, c.book_id, c.is_narrator, COUNT(u.id) n, COALESCE(SUM(u.book_id=?), 0) lines FROM characters c "
+        f"LEFT JOIN utterances u ON u.speaker_id_nullable=c.id WHERE c.{SERIES_SCOPE} AND c.canonical_name NOT LIKE "
+        "'（敘述者%' GROUP BY c.id", (book_id, book_id))
+        if (vols.get(r["book_id"], 1.0) < here or (r["book_id"] == book_id and not r["is_narrator"]))),
+        key=lambda r: (not r["is_narrator"], -r["lines"], -r["n"]))[:15]
     for c in conn.execute("SELECT * FROM characters WHERE book_id=? AND is_narrator=1 AND canonical_name LIKE '（敘述者%'",
                           (book_id,)):
         facts = [f"{f['predicate']} {f['object']}" for f in conn.execute(

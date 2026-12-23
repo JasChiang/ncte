@@ -245,9 +245,13 @@ def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new
     old = str(c["canonical_name"])
     if old == new or not (is_descriptive_name(old) or placeholder_name(old)):
         return False
-    # Never collide with another unlabelled card already owning this canonical name in the same book
-    if conn.execute("SELECT 1 FROM characters WHERE book_id=? AND canonical_name=? AND label='' AND id!=?",
-                    (c["book_id"], new, cid)).fetchone():
+    # a word another card of the series has too, or known to name more than one person: whose name it is is not the
+    # program's to say (taking it would also join the two cards' entities, and then the cards; ADR-121)
+    from .entities import is_shared
+
+    if is_shared(conn, book_id, new) or conn.execute(
+            f"SELECT 1 FROM characters WHERE {SERIES_SCOPE} AND id!=? AND (canonical_name=? OR "
+            "EXISTS (SELECT 1 FROM json_each(aliases_json) WHERE value=?))", (book_id, cid, new, new)).fetchone():
         return False
     hold_forms(conn, c)
     if ordinal is not None:
@@ -262,6 +266,7 @@ def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new
         zh = g[0] if g and g[0] else c["display_name_zh"]
     conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=?, aliases_json=?, updated_at=? WHERE id=?",
                  (new, zh, json.dumps(aliases, ensure_ascii=False), utcnow(), cid))
+    follow_name(conn, book_id, old, new)
     # Unify glossary entity links when both old descriptive name and new real name are registered under different entities
     g_old = conn.execute(f"SELECT entity_id FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",
                          (book_id, old)).fetchone()
@@ -272,6 +277,16 @@ def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new
 
         merge_into(conn, book_id, old, new, "alias", None)
     return True
+
+
+def follow_name(conn: sqlite3.Connection, book_id: str, old: str, new: str) -> None:
+    """The house style keeps each person's way of speaking under the card's Japanese name: renamed with the card
+    (unless another card still goes by the old name)."""
+    from .style import rename_voice
+
+    if old != new and not conn.execute(f"SELECT 1 FROM characters WHERE {SERIES_SCOPE} AND canonical_name=?",
+                                       (book_id, old)).fetchone():
+        rename_voice(conn, book_id, old, new)
 
 
 def label_of(c: Any) -> str:
@@ -534,7 +549,8 @@ def merge_characters(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> No
         conn.execute(sql, (keep_id, drop_id))
     conn.execute("DELETE FROM speech_examples WHERE character_id=?", (drop_id,))
     conn.execute("DELETE FROM group_members WHERE group_id=? OR member_id=? OR group_id=member_id", (drop_id, drop_id))
-    conn.execute("DELETE FROM relations WHERE a_id=? OR b_id=?", (drop_id, drop_id))  # duplicates of kept ones
+    # duplicates of kept ones, and what the two were to each other (one person is no one's 「同一人」)
+    conn.execute("DELETE FROM relations WHERE a_id=? OR b_id=? OR (a_id=b_id AND a_id=?)", (drop_id, drop_id, keep_id))
     # impressions: the kept card's stretches stay; the dropped card's come over only when the kept one has none (two
     # cards' stretches laid over each other would give a scene the wrong voice)
     if conn.execute("SELECT 1 FROM character_impressions WHERE character_id=? LIMIT 1", (keep_id,)).fetchone():
@@ -601,6 +617,10 @@ def merge_characters(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> No
                      "aliases_json=?, updated_at=? WHERE id=?",
                      (drop["canonical_name"], drop["display_name_zh"],
                       json.dumps(list(dict.fromkeys(renamed)), ensure_ascii=False), utcnow(), keep_id))
+    # a way of speaking the house style gave the dropped card is the person's (ADR-121)
+    who = conn.execute("SELECT canonical_name FROM characters WHERE id=?", (keep_id,)).fetchone()[0]
+    for was in dict.fromkeys((drop["canonical_name"], keep["canonical_name"])):
+        follow_name(conn, keep["book_id"], was, who)
     # the proposals the dropped card was made for are the kept card's now (reading the scene again finds it), and so are
     # the cards it was answered not to be
     row = conn.execute("SELECT reading_keys_json, not_same_json FROM characters WHERE id=?", (keep_id,)).fetchone()

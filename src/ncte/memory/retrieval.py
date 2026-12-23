@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..epub.units import match_text
+from ..qa.rules import term_in_text
 from ..series import INF_POS, pos, scope_clause, volumes
 from ..translation.cache import latest_translation
 from . import visibility as vis
@@ -449,7 +450,9 @@ def wordplay_for(conn: sqlite3.Connection, book_id: str, batch_rows: list[sqlite
                 seen_terms.add(term)
             continue
         r_pos = (vols.get(r["book_id"], 1.0), int(r["ordinal"]))
-        if r_pos > hz or len(term) < 2 or term in seen_terms or term in char_names or term not in batch_text:
+        # two hiragana are as likely part of another word (はし in はしゃぐ), a katakana word may be inside a longer one
+        if r_pos > hz or len(term) < 2 or term in seen_terms or term in char_names or not term_in_text(term, batch_text) \
+                or (len(term) == 2 and all("ぁ" <= ch <= "ゖ" for ch in term)):
             continue
         key = (r_pos[0], r_pos[1], int(r["id"]))
         prev = earlier_by_term.get(term)

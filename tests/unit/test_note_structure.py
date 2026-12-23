@@ -203,13 +203,14 @@ def test_scene_relations_so_far_replaces_stale_notes_and_keeps_latest_six(tmp_pa
         "('b1', 'c_a', 'c_1', '師徒', '徒弟', '師父', 1, NULL, '[]', 'v1', ?)",
         (utcnow(),),
     )
-    # Earlier stale tentative note vs newer corrected note for (c_a, c_2) in b2
+    # How they feel about each other changes; who they are to each other is not undone by it (ADR-121)
     conn.execute(
         "INSERT INTO relation_notes(book_id, scene_id, a_id, b_id, relation_zh, a_is, b_is, kind, "
         "evidence_unit_ids_json, evidence_quote, first_ordinal, created_at) VALUES "
-        "('b2', 's2', 'c_a', 'c_2', '夫妻', '妻子', '丈夫', 'identity', '[]', 'old', 2, ?), "
-        "('b2', 's2', 'c_a', 'c_2', '同事', '同事', '同事', 'identity', '[]', 'new', 12, ?)",
-        (utcnow(), utcnow()),
+        "('b2', 's2', 'c_a', 'c_2', '戒心', '戒備的人', '戒備的對象', 'feeling', '[]', 'old', 2, ?), "
+        "('b2', 's2', 'c_a', 'c_2', '同事', '同事', '同事', 'identity', '[]', 'who they are', 5, ?), "
+        "('b2', 's2', 'c_a', 'c_2', '信任', '信任的人', '信任的對象', 'feeling', '[]', 'new', 12, ?)",
+        (utcnow(), utcnow(), utcnow()),
     )
     # Add 6 more later notes (c_3..c_8) so total > 6
     for i in range(3, 9):
@@ -221,12 +222,12 @@ def test_scene_relations_so_far_replaces_stale_notes_and_keeps_latest_six(tmp_pa
         )
     conn.commit()
 
-    # At ordinal 15 in b2: sees v1 established relation + corrected c_2 note (not stale 夫妻)
+    # At ordinal 15 in b2: sees v1 established relation + who c_2 is + the latest feeling (not the earlier one)
     kin15 = _relations_so_far(conn, "b2", 15)
     assert "角色1的師父" not in kin15["c_a"]  # b_is for c_a is 徒弟, so for c_a it says 角色1的徒弟
     assert "角色1的徒弟" in kin15["c_a"]
     assert "角色2的同事" in kin15["c_a"]
-    assert not any("丈夫" in x or "妻子" in x for x in kin15["c_a"])
+    assert "角色2的信任的人" in kin15["c_a"] and not any("戒備" in x for x in kin15["c_a"])
 
     # At ordinal 40 in b2: capped at 6 most recent (c_3..c_8), NOT earliest 6
     kin40 = _relations_so_far(conn, "b2", 40)
@@ -384,7 +385,7 @@ def test_wordplay_for_shares_series_notes_and_respects_horizon(tmp_path: Path):
 def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
     from ncte.analysis import house_style
     from ncte.llm.schemas import HouseStyleOutput
-    from ncte.memory.style import SeriesStyle, load_style, save_style
+    from ncte.memory.style import SeriesStyle, VolumeStyle, load_style, save_style
 
     conn = _setup_series_db(tmp_path)
     _add_char(conn, "c_v1", "b1", "カイト", "凱特", 1)
@@ -395,6 +396,7 @@ def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
         rules=["様一律譯作大人"],
         voices={"カイト": "「〜ですぞ」譯作「〜呀」（老派紳士）"},
         auto=True,
+        volumes={"b1": VolumeStyle(rules=["様一律譯作大人"], voices={"カイト": "「〜ですぞ」譯作「〜呀」（老派紳士）"})},
     ))
     conn.commit()
 
@@ -418,7 +420,7 @@ def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
     assert merged.rules == ["様一律譯作大人", "先輩譯作學姊"]
     assert "カイト" in merged.voices and "ミナ" in merged.voices
 
-    # Single-book / Vol 1 re-run still replaces auto style cleanly
+    # Vol 1 read again replaces what vol 1 set; what vol 2 set (and is translated with) stays (ADR-121)
     parsed1 = HouseStyleOutput.model_validate({
         "honorifics": "omit",
         "honorifics_reason": "單書重定",
@@ -427,9 +429,9 @@ def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
     })
     house_style.apply(conn, "b1", parsed1, {})
     replaced = load_style(conn, "b1")
-    assert replaced.honorifics == "omit"
-    assert replaced.rules == ["新規則"]
-    assert replaced.voices == {}
+    assert replaced.honorifics == "explicit"
+    assert replaced.rules == ["新規則", "様一律譯作大人", "先輩譯作學姊"]
+    assert set(replaced.voices) == {"ミナ"}
 
 
 
@@ -457,12 +459,14 @@ def test_house_style_new_volume_rules_survive_a_full_list(tmp_path: Path):
     assert not got.get("rules_dropped")
 
     # volume after volume: the newest volume's rules are always kept, the total stays bounded, the loss is reported
-    for k in range(3):
+    for k in range(3, 6):
+        conn.execute("INSERT INTO books(id, source_path, stored_path, sha256, title, import_time, series_id, volume_index) "
+                     "VALUES (?,?,?,?,?,'2026-01-03','sr1',?)", (f"b{k}", f"v{k}", f"v{k}", f"h{k}", f"Vol {k}", float(k)))
         parsed = HouseStyleOutput.model_validate(
             {"honorifics": "natural", "rules": [f"第{k}批規則{i}" for i in range(house_style.MAX_RULES)]})
-        _, refs = house_style.request(conn, "b2")
-        got = house_style.apply(conn, "b2", parsed, refs)
-        rules = load_style(conn, "b2").rules
+        _, refs = house_style.request(conn, f"b{k}")
+        got = house_style.apply(conn, f"b{k}", parsed, refs)
+        rules = load_style(conn, f"b{k}").rules
         assert set(parsed.rules) <= set(rules)
         assert len(rules) <= house_style.MAX_SERIES_RULES
     assert got["rules_dropped"] > 0
@@ -511,8 +515,8 @@ def test_later_volume_ends_an_earlier_volumes_relation(tmp_path: Path):
 
 
 def test_group_relation_stays_when_members_have_another_one(tmp_path: Path):
-    """主從 with a group is not replaced by each member being a 同學 of the same person: only the same relation
-    said of every member makes the group's redundant (ADR-120)."""
+    """主從 with a group is not said again by each member being a 同學 of the same person: only the same relation of
+    every member makes the group's line redundant on a map (ADR-120, ADR-121)."""
     from ncte.analysis import relations
     from ncte.llm.schemas import RelationsOutput
 
@@ -533,7 +537,9 @@ def test_group_relation_stays_when_members_have_another_one(tmp_path: Path):
         out = [_rel_out("c0", "cg", "主從", "主人", "隨從", "n1"), _rel_out("c0", "c1", rel, a_is, b_is, "n2"),
                _rel_out("c0", "c2", rel, a_is, b_is, "n3")]
         relations.apply(conn, "b1", [(RelationsOutput.model_validate({"relations": out}), lk)])
-        return {r["relation_zh"] for r in relations.visible(conn, "b1", 3) if "c_grp" in (r["a_id"], r["b_id"])}
+        rows = relations.visible(conn, "b1", 3)
+        assert "主從" in {r["relation_zh"] for r in rows if "c_grp" in (r["a_id"], r["b_id"])}  # it holds on (ADR-121)
+        return {rows[i]["relation_zh"] for i in relations.told_by_members(rows, {"c_grp": {"c_1", "c_2"}})}
 
-    assert run("同學", "同學", "同學") == {"主從"}
-    assert run("主僕", "主人", "隨從") == set()  # the same thing in other words: the member's role is the group's
+    assert run("同學", "同學", "同學") == set()
+    assert run("主僕", "主人", "隨從") == {"主從"}  # the same thing in other words: the member's role is the group's

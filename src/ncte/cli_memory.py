@@ -1107,7 +1107,7 @@ def style_show(epub: Annotated[str, typer.Argument()],
     book = _book(epub)  # selects the series database: read state.conn only afterwards
     style = load_style(state.conn, book.id)
     if as_json:
-        echo_json(style.model_dump())
+        echo_json(style.model_dump(exclude={"volumes"}))  # which volume set what is the program's record
     else:
         _print_style(style)
 
@@ -1130,6 +1130,7 @@ def style_set(epub: Annotated[str, typer.Argument()],
     style = load_style(conn, book.id)
     data = style.model_dump()
     data["auto"] = False  # a person changed it: kept from now on (ADR-053)
+    data["volumes"] = {}  # no volume's own any more
     if honorifics:
         if honorifics != data["honorifics"]:
             data["honorifics_reason"] = ""  # the model's reason was for its own choice

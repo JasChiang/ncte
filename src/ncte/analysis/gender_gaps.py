@@ -20,6 +20,8 @@ from ..epub.units import match_text
 from ..llm.schemas import GenderGapsOutput
 from ..memory import repository as repo
 from ..memory.db import Transaction
+from ..memory.visibility import visible_characters
+from ..series import SERIES_SCOPE
 from .relations import _around, _forms, read_text
 from .terms import _spread
 
@@ -31,8 +33,8 @@ TEXT_CHARS = 200
 
 
 def candidates(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
-    """The characters of this volume without a gender who speak or are named often enough, each with the paragraphs
-    (story order) where they speak, are named or are spoken to."""
+    """The characters without a gender who speak or are named often enough in this volume, one who came back from an
+    earlier volume too (ADR-121), each with the paragraphs (story order) where they speak, are named or are spoken to."""
     paras = {r["id"]: r for r in read_text(conn, book_id)}
     every = repo.characters(conn, book_id)
     # a word other cards have too (「母親」 of three people) finds no sentence for any of them: those are found by id,
@@ -68,20 +70,21 @@ def candidates(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
             for who in (r[0], r[1]):
                 referred.setdefault(str(who), set()).add(r[2])
     genders = {g["character_id"]: g for g in conn.execute(
-        "SELECT g.* FROM character_gender g JOIN characters c ON c.id=g.character_id WHERE c.book_id=?", (book_id,))}
-    rows = conn.execute("SELECT * FROM characters WHERE book_id=? AND is_group=0 ORDER BY known_from_ordinal",
-                        (book_id,)).fetchall()
+        f"SELECT * FROM character_gender WHERE {SERIES_SCOPE}", (book_id,))}
     out = []
-    for c in rows:
+    for c in visible_characters(conn, book_id, (1 << 62) - 1):
+        if c["is_group"]:
+            continue
+        start = c["known_from_ordinal"] if c["book_id"] == book_id else -1  # known since before this volume
         # a gender read only later than the card is first there leaves the stretch before it without one: asked with
         # sentences up to where it was read (a person's choice, or one known from the start, is no gap)
         g = genders.get(c["id"])
         if g is not None and (g["origin"] == "human" or g["book_id"] != book_id
-                              or g["ordinal"] <= c["known_from_ordinal"]):
+                              or g["ordinal"] <= start):
             continue
         until = g["ordinal"] if g is not None else None
 
-        def ok(uid: str, lo: int = c["known_from_ordinal"], hi: int | None = until) -> bool:  # this stretch only
+        def ok(uid: str, lo: int = start, hi: int | None = until) -> bool:  # this stretch only
             o = paras[uid]["ordinal"]
             return o >= lo and (hi is None or o < hi)
 

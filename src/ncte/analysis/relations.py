@@ -519,7 +519,6 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
                      "((e.a_id=relations.a_id AND e.b_id=relations.b_id) OR (e.a_id=relations.b_id AND e.b_id=relations.a_id)))",
                      (book_id,))
         _collapse_descriptive_same_person(conn, book_id, stats)
-        _retire_superseded_group_relations(conn, book_id, stats)
         for r in ended_later:
             conn.execute("UPDATE relations SET until_ordinal=?, until_book_id=? WHERE book_id=? AND a_id=? AND b_id=? AND "
                          "relation_zh=? AND origin='llm' AND until_ordinal IS NULL",
@@ -527,60 +526,33 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
     return n
 
 
-def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:
-    """End (or drop) a group relation once every member of that group has the same relation with the same partner: the
-    same name for it, or the member is to the partner what the group is (隨從). Another relation of the members
-    (同學) says nothing about the group's (主從), which stays (ADR-120)."""
-    members_of: dict[str, set[str]] = {}
-    for g_id, m_id in conn.execute("SELECT group_id, member_id FROM group_members WHERE book_id=?", (book_id,)):
-        members_of.setdefault(str(g_id), set()).add(str(m_id))
-    if not members_of:
-        return 0
-    retired = 0
-    rows = conn.execute(
-        "SELECT rowid, a_id, b_id, a_is, b_is, relation_zh, kind, period, since_ordinal FROM relations "
-        "WHERE book_id=? AND origin='llm' AND until_ordinal IS NULL AND kind IN ('identity', 'feeling')",
-        (book_id,),
-    ).fetchall()
-    for r in rows:
-        a_is_grp = r["a_id"] in members_of
-        b_is_grp = r["b_id"] in members_of
-        if a_is_grp == b_is_grp:
-            continue
-        grp, other = (r["a_id"], r["b_id"]) if a_is_grp else (r["b_id"], r["a_id"])
-        role = (r["a_is"] if a_is_grp else r["b_is"]) or ""
-        members = [m for m in members_of[grp] if m != other]
-        if not members:
-            continue
-        per = r["period"] or ""
-        min_sinces: list[int] = []
-        complete = True
-        for m in members:
-            hit = conn.execute(
-                "SELECT MIN(since_ordinal) FROM relations "
-                "WHERE book_id=? AND until_ordinal IS NULL AND kind=? AND COALESCE(period, '')=? "
-                "AND ((a_id=? AND b_id=? AND (relation_zh=? OR (?!='' AND a_is=?))) OR "
-                "(a_id=? AND b_id=? AND (relation_zh=? OR (?!='' AND b_is=?))))",
-                (book_id, r["kind"], per, m, other, r["relation_zh"], role, role, other, m, r["relation_zh"], role, role),
-            ).fetchone()
-            if hit is None or hit[0] is None:
-                complete = False
-                break
-            min_sinces.append(int(hit[0]))
-        if not complete:
-            continue
-        cut = max(min_sinces)
-        if cut > int(r["since_ordinal"]):
-            conn.execute("UPDATE relations SET until_ordinal=? WHERE rowid=?", (cut, r["rowid"]))
-        else:
-            conn.execute("DELETE FROM relations WHERE rowid=?", (r["rowid"],))
-        retired += 1
-        stats["group_relations_retired"] = stats.get("group_relations_retired", 0) + 1
-    return retired
+def told_by_members(rows: list[sqlite3.Row], members_of: dict[str, set[str]]) -> set[int]:
+    """Positions in ``rows`` (relations holding at one point of the story) of the group relations every member of the
+    group has too, with the same partner: the same name for it, or the member is to the partner what the group is
+    (隨從). Only a map leaves such a line out; the relation itself holds on — a group that still speaks as one is still
+    the lord's (ADR-121). Another relation of the members (同學) says nothing about the group's (主從)."""
+    def sides(r: sqlite3.Row) -> list[tuple[str, str, str]]:
+        return [(r["a_id"], r["b_id"], r["a_is"] or ""), (r["b_id"], r["a_id"], r["b_is"] or "")]
+
+    out = set()
+    for i, r in enumerate(rows):
+        for group, other, role in sides(r):
+            members = members_of.get(group, set()) - {other}
+            if not members or other in members_of:
+                continue
+            same = {me for s in rows if (s["kind"], s["period"] or "") == (r["kind"], r["period"] or "")
+                    for me, to, as_ in sides(s) if to == other and (s["relation_zh"] == r["relation_zh"] or role and as_ == role)}
+            if members <= same:
+                out.add(i)
+    return out
 
 
 def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:
-    """Auto-merge a 0-utterance descriptive card into the named card it is explicitly linked to via ``same_person``."""
+    """A description's card without a line (「黒髪の女性」) and the named card the relations step read as the same person
+    become one card — only when the reader has always known it: said by the time the later of the two was first seen.
+    An identity revealed after both were known is part of the story: the two stay, told as one from the reveal on
+    (one card would show both names together before it). Two genders, or another relation between the two (兄弟), say
+    the reading does not hold together: nothing is joined (ADR-121)."""
     from ..memory import repository as repo
     from ..memory.entities import record_link
     from ..series import pos
@@ -591,7 +563,7 @@ def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, st
         "WHERE book_id=? AND kind='same_person' AND certainty='explicit' AND origin='llm'",
         (book_id,),
     ).fetchall()
-    for a_id, b_id, _since in rows:
+    for a_id, b_id, since in rows:
         a = conn.execute("SELECT * FROM characters WHERE id=?", (a_id,)).fetchone()
         b = conn.execute("SELECT * FROM characters WHERE id=?", (b_id,)).fetchone()
         if a is None or b is None or a["id"] == b["id"]:
@@ -608,9 +580,16 @@ def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, st
         # Keep genuine active dual-identity personas separate when the descriptive card has spoken lines
         if conn.execute("SELECT 1 FROM utterances WHERE speaker_id_nullable=? LIMIT 1", (drop["id"],)).fetchone():
             continue
-        later = pos(conn, keep["book_id"], keep["known_from_ordinal"]) > pos(
-            conn, drop["book_id"], drop["known_from_ordinal"]
-        )
+        seen = {c["id"]: pos(conn, c["book_id"], c["known_from_ordinal"]) for c in (a, b)}
+        if pos(conn, book_id, since) > max(seen.values()):
+            continue
+        genders = {g[0] for g in conn.execute("SELECT gender FROM character_gender WHERE character_id IN (?,?)",
+                                              (a_id, b_id)) if g[0] in ("female", "male")}
+        if len(genders) > 1 or conn.execute(
+                "SELECT 1 FROM relations WHERE kind!='same_person' AND ((a_id=? AND b_id=?) OR (a_id=? AND b_id=?))",
+                (a_id, b_id, b_id, a_id)).fetchone():
+            continue
+        later = seen[keep["id"]] > seen[drop["id"]]
         mine = {drop["canonical_name"], *json.loads(drop["aliases_json"] or "[]")}
         own = [f for f in [keep["canonical_name"], *json.loads(keep["aliases_json"] or "[]")] if f not in mine]
         repo.merge_characters(conn, keep["id"], drop["id"])
@@ -621,7 +600,6 @@ def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, st
                 origin="same_person", status="accepted",
                 unit_id=keep["known_from_unit_id"], quote=None, ordinal=keep["known_from_ordinal"],
             )
-        conn.execute("DELETE FROM relations WHERE book_id=? AND a_id=b_id", (book_id,))
         merged += 1
         stats["same_person_merged"] = stats.get("same_person_merged", 0) + 1
     return merged

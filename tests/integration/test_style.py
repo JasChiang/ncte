@@ -21,7 +21,7 @@ def test_payload_filters_voices():
     st = SeriesStyle(honorifics="omit", rules=["先輩一律譯「學姊」"], voices={"ミナ": "有禮貌的敬語", "リリア": "王族口吻"})
     p = style_payload(st, "「カイト、遅いですよ」とミナ")
     assert p["rules"] == ["先輩一律譯「學姊」"] and p["voices"] == {"ミナ": "有禮貌的敬語"} and "省略" in p["honorifics"]
-    assert style_payload(st, "無名", ["リリア"])["voices"] == {"リリア": "王族口吻"}
+    assert style_payload(st, "無名", {"リリア": "リリア"})["voices"] == {"リリア": "王族口吻"}
 
 
 def test_style_reaches_every_volume_request(conn, cfg, fixtures):

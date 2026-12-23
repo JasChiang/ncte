@@ -438,7 +438,7 @@ def character_for_form(conn: sqlite3.Connection, book_id: str, name: str) -> str
 def reconcile_characters(conn: sqlite3.Connection, book_id: str) -> int:
     """Single source of truth: characters whose names are forms of the same entity are merged into the
     character of the entity's official form (ADR-021)."""
-    from .repository import merge_characters
+    from .repository import merge_characters, not_same
 
     # a card known only by other cards' words (ADR-103) is merged by the second look's answer, never by its words
     chars = {r[0]: r[1] for r in conn.execute(f"SELECT canonical_name, id FROM characters WHERE {SERIES_SCOPE} AND "
@@ -453,6 +453,8 @@ def reconcile_characters(conn: sqlite3.Connection, book_id: str) -> int:
     for members in groups.values():
         ids = list(dict.fromkeys(cid for _, cid in sorted(members, key=lambda m: m[0] != "official")))
         for drop in ids[1:]:
+            if not_same(conn, ids[0], drop):  # answered to be two people: a shared form does not make them one (ADR-121)
+                continue
             merge_characters(conn, ids[0], drop)
             n += 1
     return n

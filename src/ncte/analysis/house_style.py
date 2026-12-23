@@ -23,15 +23,28 @@ from ..memory.repository import (
     character_basics,
     model_name,  # someone of another time: with the model's reading (ADR-103)
 )
-from ..memory.style import SeriesStyle, load_style, save_style
-from ..series import scope_ids, volume_of, volumes
+from ..memory.style import SeriesStyle, VolumeStyle, load_style, save_style
+from ..series import SERIES_SCOPE, scope_ids, volume_of, volumes
 from .impressions import main_characters
 
 
-def _has_earlier_volume(conn: sqlite3.Connection, book_id: str) -> bool:
-    cur_vol = volume_of(conn, book_id)
+def _of_others(conn: sqlite3.Connection, book_id: str, style: SeriesStyle) -> tuple[list[str], dict[str, str], set[str]]:
+    """The rules and ways of speaking the series has from its other volumes, in the volumes' order, and the rules they
+    dropped (ADR-121). What no volume is recorded for is kept as from another, when the series has another."""
+    if len(scope_ids(conn, book_id)) < 2:
+        return [], {}, set()
     vols = volumes(conn)
-    return any(bid != book_id and vols.get(bid, 1.0) < cur_vol for bid in scope_ids(conn, book_id))
+    recorded = list(style.volumes.values())
+    rules = [r for r in style.rules if not any(r in v.rules for v in recorded)]
+    voices = {k: t for k, t in style.voices.items() if not any(k in v.voices for v in recorded)}
+    dropped: set[str] = set()
+    for b, v in sorted(style.volumes.items(), key=lambda x: (vols.get(x[0], 1.0), x[0])):
+        if b != book_id:
+            rules += v.rules
+            voices.update(v.voices)
+            dropped |= set(v.dropped)
+    return [r for r in dict.fromkeys(rules) if r not in dropped], voices, dropped
+
 
 LINES = 12  # spread through the book
 MAX_RULES = 10  # house rules one volume sets; each main honorific type may take one (ADR-074)
@@ -128,13 +141,15 @@ def request(conn: sqlite3.Connection, book_id: str) -> tuple[dict[str, Any], dic
             counted[a["form_ja"]] = counted.get(a["form_ja"], 0) + int(a["uses"] or 0)
     forms = [f"{f}×{n}" for f, n in sorted(counted.items(), key=lambda x: -x[1])[:40]]
     names = [f"{g['source_term']}→{g['target_term']}" for g in conn.execute(
-        "SELECT source_term, target_term FROM glossary WHERE book_id=? ORDER BY verified DESC, id LIMIT 80", (book_id,))]
+        f"SELECT source_term, target_term FROM glossary WHERE {SERIES_SCOPE} ORDER BY book_id!=?, verified DESC, id LIMIT 80",
+        (book_id, book_id))]
     req: dict[str, Any] = {"task": "house_style", "characters": items, "address_forms": forms}
     existing = load_style(conn, book_id)
-    if _has_earlier_volume(conn, book_id) and not existing.is_default():
-        rules = [{"ref": f"r{k}", "rule": r} for k, r in enumerate(existing.rules, 1)]
+    theirs, their_voices, _ = _of_others(conn, book_id, existing)
+    if theirs or their_voices or any(b != book_id for b in existing.volumes):
+        rules = [{"ref": f"r{k}", "rule": r} for k, r in enumerate(theirs, 1)]
         refs.update({r["ref"]: r["rule"] for r in rules})
-        req["existing_style"] = {"honorifics": existing.honorifics, "rules": rules, "voices": existing.voices}
+        req["existing_style"] = {"honorifics": existing.honorifics, "rules": rules, "voices": their_voices}
     if names:
         req["names"] = names
     # what reading found at one paragraph (a style borrowed from a classic, a reference): a device the book uses
@@ -174,19 +189,22 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
             continue
         line = f"「{habit}」譯作「{h.render_zh.strip()}」" + (f"（{h.note.strip()}）" if h.note.strip() else "")
         voices[names[cid]] = (voices.get(names[cid], "") + "；" + line).lstrip("；")
-    if _has_earlier_volume(conn, book_id) and style.auto and not style.is_default():
-        honorifics = style.honorifics
-        reason = style.honorifics_reason or parsed.honorifics_reason.strip()[:300]
-        merged_voices = {**style.voices, **voices}
-        merged_rules, lost = _series_rules(style.rules, [r.strip() for r in parsed.rules if r.strip()],
-                                           {refs[x] for x in parsed.drop_rules if x in refs and x.startswith("r")})
-    else:
-        honorifics = parsed.honorifics
-        reason = parsed.honorifics_reason.strip()[:300]
-        merged_voices = voices
-        merged_rules = [r.strip() for r in parsed.rules if r.strip()][:MAX_RULES]
-    new = SeriesStyle(honorifics=honorifics, honorifics_reason=reason, rules=merged_rules,
-                      voices=merged_voices, notes=style.notes, auto=True)
+    # this volume's part of the series style is replaced, the other volumes' stays (ADR-121): a volume read again, in
+    # whatever order, neither doubles its own rules nor wipes another's
+    mine = VolumeStyle(rules=list(dict.fromkeys(r.strip() for r in parsed.rules if r.strip()))[:MAX_RULES], voices=voices,
+                       dropped=[refs[x] for x in parsed.drop_rules if x in refs and x.startswith("r")])
+    theirs, their_voices, dropped = _of_others(conn, book_id, style)
+    kept, lost = _series_rules(theirs, mine.rules, dropped | set(mine.dropped))
+    vols, here = volumes(conn), volume_of(conn, book_id)
+    others = {b: v for b, v in style.volumes.items() if b != book_id}
+    at = {r: vols.get(b, 1.0) for b, v in {**others, book_id: mine}.items() for r in v.rules}
+    later = {k for b, v in others.items() if vols.get(b, 1.0) > here for k in v.voices}
+    honorifics, reason = parsed.honorifics, parsed.honorifics_reason.strip()[:300]
+    if theirs or their_voices or others:  # what the other volumes are translated with
+        honorifics, reason = style.honorifics, style.honorifics_reason or reason
+    new = SeriesStyle(honorifics=honorifics, honorifics_reason=reason, rules=sorted(kept, key=lambda r: at.get(r, 0.0)),
+                      voices={**their_voices, **{k: v for k, v in voices.items() if k not in later}}, notes=style.notes,
+                      auto=True, volumes={**style.volumes, book_id: mine})
     save_style(conn, book_id, new)
     return {"habits": len(parsed.habits), "rules": len(new.rules), **({"rules_dropped": lost} if lost else {})}
 
@@ -194,7 +212,7 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
 def names_seen(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
     """The renderings in the glossary now (``ja`` → ``zh``): what the house style is chosen with."""
     return {g["source_term"]: g["target_term"] for g in conn.execute(
-        "SELECT source_term, target_term FROM glossary WHERE book_id=?", (book_id,)) if g["target_term"]}
+        f"SELECT source_term, target_term FROM glossary WHERE {SERIES_SCOPE}", (book_id,)) if g["target_term"]}
 
 
 def follow_renames(conn: sqlite3.Connection, book_id: str, seen: dict[str, str]) -> dict[str, str]:
@@ -212,7 +230,12 @@ def follow_renames(conn: sqlite3.Connection, book_id: str, seen: dict[str, str])
         return {}
     # one pass, longest first: a new name that contains an old one is not replaced twice
     old = re.compile("|".join(re.escape(o) for o in sorted(changed, key=len, reverse=True)))
-    voices = {who: old.sub(lambda m: changed[m.group(0)], text) for who, text in style.voices.items()}
-    if voices != style.voices:
-        save_style(conn, book_id, style.model_copy(update={"voices": voices}))
+
+    def renamed(voices: dict[str, str]) -> dict[str, str]:
+        return {who: old.sub(lambda m: changed[m.group(0)], text) for who, text in voices.items()}
+
+    after = style.model_copy(update={"voices": renamed(style.voices), "volumes": {
+        b: v.model_copy(update={"voices": renamed(v.voices)}) for b, v in style.volumes.items()}})
+    if after != style:
+        save_style(conn, book_id, after)
     return changed

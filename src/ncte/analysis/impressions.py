@@ -84,7 +84,7 @@ def requests(conn: sqlite3.Connection, book_id: str, only: set[str] | None = Non
                 "SELECT * FROM address_terms WHERE book_id=? AND speaker_id=? ORDER BY uses DESC", (book_id, c["id"]))
                 if calls_by(conn, a)][:6]
             rel_lines = [
-                f"{r['a_is'] if r['a_id'] == c['id'] else r['b_is']}"
+                f"{(r['a_is'] if r['a_id'] == c['id'] else r['b_is']) or r['relation_zh']}"
                 f"（對{names.get(r['b_id'] if r['a_id'] == c['id'] else r['a_id'], '?')}）{relation_guess(r)}"
                 for r in visible_relations(conn, book_id, None)
                 if r["a_id"] == c["id"] or r["b_id"] == c["id"]
