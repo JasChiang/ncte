@@ -497,6 +497,8 @@ class HouseStyleOutput(_M):
     honorifics_reason: str = ""
     habits: list[SpeechHabit] = Field(default_factory=list)
     rules: list[str] = Field(default_factory=list)
+    # a later volume (ADR-120): refs of the series' earlier rules a rule above now says, or that contradict it
+    drop_rules: list[str] = Field(default_factory=list)
 
 
 # ------------------------------------------------------------ bilingual proofreading (ADR-051)

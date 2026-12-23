@@ -27,7 +27,7 @@ from ..memory.repository import (
     qualified_fact,
 )
 from ..memory.visibility import visible_relations
-from ..series import SERIES_SCOPE, volume_of, volumes
+from ..series import SERIES_SCOPE, scope_ids, volume_of, volumes
 from .terms import _spread
 
 MAX_PAIRS = 40
@@ -445,12 +445,21 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
     with Transaction(conn):
         manual = {(r["a_id"], r["b_id"], r["relation_zh"]) for r in conn.execute(
             "SELECT * FROM relations WHERE book_id=? AND origin!='llm'", (book_id,))}
+        # what this book said is said again: its relations go, and the ends it placed on earlier volumes' relations;
+        # an end a later volume placed on one of this book's is put back below, on the same relation if it is said again
+        ended_later = conn.execute("SELECT a_id, b_id, relation_zh, until_ordinal, until_book_id FROM relations WHERE "
+                                   "book_id=? AND origin='llm' AND until_book_id IS NOT NULL", (book_id,)).fetchall()
         if only is None:
             conn.execute("DELETE FROM relations WHERE book_id=? AND origin='llm'", (book_id,))
+            conn.execute("UPDATE relations SET until_ordinal=NULL, until_book_id=NULL WHERE until_book_id=?", (book_id,))
         for a, b in only or []:
             conn.execute("DELETE FROM relations WHERE book_id=? AND origin='llm' AND ((a_id=? AND b_id=?) OR "
                          "(a_id=? AND b_id=?))", (book_id, a, b, b, a))
+            conn.execute("UPDATE relations SET until_ordinal=NULL, until_book_id=NULL WHERE until_book_id=? AND "
+                         "((a_id=? AND b_id=?) OR (a_id=? AND b_id=?))", (book_id, a, b, b, a))
         placed: list[tuple[str, str, str, int, str | None, str]] = []
+        here, vols = volume_of(conn, book_id), volumes(conn)
+        earlier = [b for b in scope_ids(conn, book_id) if vols.get(b, 1.0) < here]
         for parsed, lk in results:
             chars, ev = lk["_chars"], lk["_ev"]
             allowed = set().union(*lk["_allowed"].values()) if lk["_allowed"] else set()
@@ -490,10 +499,19 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
                 continue
             target = replaces if "：" in replaces else at_period(replaces, when)
             # a person's relation is the person's to end
-            conn.execute("UPDATE relations SET until_ordinal=? WHERE rowid=(SELECT rowid FROM relations WHERE book_id=? "
-                         "AND relation_zh=? AND since_ordinal<? AND until_ordinal IS NULL AND origin='llm' AND ((a_id=? "
-                         "AND b_id=?) OR (a_id=? AND b_id=?)) ORDER BY since_ordinal DESC LIMIT 1)",
-                         (since, book_id, target, since, a, b, b, a))
+            ended = conn.execute(
+                "UPDATE relations SET until_ordinal=? WHERE rowid=(SELECT rowid FROM relations WHERE book_id=? "
+                "AND relation_zh=? AND since_ordinal<? AND until_ordinal IS NULL AND origin='llm' AND ((a_id=? "
+                "AND b_id=?) OR (a_id=? AND b_id=?)) ORDER BY since_ordinal DESC LIMIT 1)",
+                (since, book_id, target, since, a, b, b, a)).rowcount
+            # 婚約者 since volume 1, 夫妻 in this one: the earlier volume's ends here too (ADR-120)
+            if earlier:
+                ended += conn.execute(
+                    f"UPDATE relations SET until_ordinal=?, until_book_id=? WHERE book_id IN ({','.join('?' * len(earlier))}) "
+                    "AND relation_zh=? AND until_ordinal IS NULL AND origin='llm' AND ((a_id=? AND b_id=?) OR "
+                    "(a_id=? AND b_id=?))", (since, book_id, *earlier, target, a, b, b, a)).rowcount
+            if not ended:
+                stats["replaces_unmatched"] = stats.get("replaces_unmatched", 0) + 1
         # the same relation said again while an earlier stretch of it still holds is that stretch going on, not a new one
         conn.execute("DELETE FROM relations WHERE book_id=? AND origin='llm' AND EXISTS (SELECT 1 FROM relations e WHERE "
                      "e.book_id=relations.book_id AND e.relation_zh=relations.relation_zh AND e.since_ordinal<"
@@ -502,11 +520,17 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[RelationsO
                      (book_id,))
         _collapse_descriptive_same_person(conn, book_id, stats)
         _retire_superseded_group_relations(conn, book_id, stats)
+        for r in ended_later:
+            conn.execute("UPDATE relations SET until_ordinal=?, until_book_id=? WHERE book_id=? AND a_id=? AND b_id=? AND "
+                         "relation_zh=? AND origin='llm' AND until_ordinal IS NULL",
+                         (r["until_ordinal"], r["until_book_id"], book_id, r["a_id"], r["b_id"], r["relation_zh"]))
     return n
 
 
 def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, stats: dict[str, int]) -> int:
-    """End (or drop) a group relation once every member of that group has its own relation with the same partner."""
+    """End (or drop) a group relation once every member of that group has the same relation with the same partner: the
+    same name for it, or the member is to the partner what the group is (隨從). Another relation of the members
+    (同學) says nothing about the group's (主從), which stays (ADR-120)."""
     members_of: dict[str, set[str]] = {}
     for g_id, m_id in conn.execute("SELECT group_id, member_id FROM group_members WHERE book_id=?", (book_id,)):
         members_of.setdefault(str(g_id), set()).add(str(m_id))
@@ -514,7 +538,7 @@ def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, s
         return 0
     retired = 0
     rows = conn.execute(
-        "SELECT rowid, a_id, b_id, kind, period, since_ordinal FROM relations "
+        "SELECT rowid, a_id, b_id, a_is, b_is, relation_zh, kind, period, since_ordinal FROM relations "
         "WHERE book_id=? AND origin='llm' AND until_ordinal IS NULL AND kind IN ('identity', 'feeling')",
         (book_id,),
     ).fetchall()
@@ -524,6 +548,7 @@ def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, s
         if a_is_grp == b_is_grp:
             continue
         grp, other = (r["a_id"], r["b_id"]) if a_is_grp else (r["b_id"], r["a_id"])
+        role = (r["a_is"] if a_is_grp else r["b_is"]) or ""
         members = [m for m in members_of[grp] if m != other]
         if not members:
             continue
@@ -534,8 +559,9 @@ def _retire_superseded_group_relations(conn: sqlite3.Connection, book_id: str, s
             hit = conn.execute(
                 "SELECT MIN(since_ordinal) FROM relations "
                 "WHERE book_id=? AND until_ordinal IS NULL AND kind=? AND COALESCE(period, '')=? "
-                "AND ((a_id=? AND b_id=?) OR (a_id=? AND b_id=?))",
-                (book_id, r["kind"], per, m, other, other, m),
+                "AND ((a_id=? AND b_id=? AND (relation_zh=? OR (?!='' AND a_is=?))) OR "
+                "(a_id=? AND b_id=? AND (relation_zh=? OR (?!='' AND b_is=?))))",
+                (book_id, r["kind"], per, m, other, r["relation_zh"], role, role, other, m, r["relation_zh"], role, role),
             ).fetchone()
             if hit is None or hit[0] is None:
                 complete = False
@@ -606,6 +632,6 @@ def visible(conn: sqlite3.Connection, book_id: str, upto: int | None = None) -> 
     q = "SELECT * FROM relations WHERE book_id=?"
     params: list[Any] = [book_id]
     if upto is not None:
-        q += " AND since_ordinal<=? AND (until_ordinal IS NULL OR until_ordinal>?)"
+        q += " AND since_ordinal<=? AND (until_ordinal IS NULL OR until_ordinal>? OR until_book_id IS NOT NULL)"
         params += [upto, upto]
     return conn.execute(q + " ORDER BY since_ordinal", params).fetchall()

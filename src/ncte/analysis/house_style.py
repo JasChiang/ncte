@@ -34,7 +34,8 @@ def _has_earlier_volume(conn: sqlite3.Connection, book_id: str) -> bool:
     return any(bid != book_id and vols.get(bid, 1.0) < cur_vol for bid in scope_ids(conn, book_id))
 
 LINES = 12  # spread through the book
-MAX_RULES = 10  # house rules kept; each main honorific type may take one (ADR-074)
+MAX_RULES = 10  # house rules one volume sets; each main honorific type may take one (ADR-074)
+MAX_SERIES_RULES = 20  # rules a series keeps, earlier volumes' included (ADR-120)
 READER_NOTES = 40  # notes from reading; a book has a few (3 in one 3,300-paragraph book)
 EXAMPLES = 8  # one line for each repeated ending, so a habit is seen whatever the spread picks
 _END = re.compile(r"[」』！？!?…―─。、　 ～ー\s]+$")
@@ -131,7 +132,9 @@ def request(conn: sqlite3.Connection, book_id: str) -> tuple[dict[str, Any], dic
     req: dict[str, Any] = {"task": "house_style", "characters": items, "address_forms": forms}
     existing = load_style(conn, book_id)
     if _has_earlier_volume(conn, book_id) and not existing.is_default():
-        req["existing_style"] = {"honorifics": existing.honorifics, "rules": existing.rules, "voices": existing.voices}
+        rules = [{"ref": f"r{k}", "rule": r} for k, r in enumerate(existing.rules, 1)]
+        refs.update({r["ref"]: r["rule"] for r in rules})
+        req["existing_style"] = {"honorifics": existing.honorifics, "rules": rules, "voices": existing.voices}
     if names:
         req["names"] = names
     # what reading found at one paragraph (a style borrowed from a classic, a reference): a device the book uses
@@ -144,8 +147,21 @@ def request(conn: sqlite3.Connection, book_id: str) -> tuple[dict[str, Any], dic
     return req, refs
 
 
+def _series_rules(old: list[str], new: list[str], dropped: set[str]) -> tuple[list[str], int]:
+    """The earlier volumes' rules without the ones the model folded into a new rule, then this volume's own. The list
+    is bounded; this volume's rules are always in it (they are what the book about to be translated needs), so what
+    does not fit comes off the end of the earlier ones. Returns the rules and how many did not fit."""
+    new = list(dict.fromkeys(new))[:MAX_RULES]
+    kept = [r for r in dict.fromkeys(old) if r not in dropped or r in new]
+    room = MAX_SERIES_RULES - len([r for r in new if r not in kept])
+    lost = [r for r in kept[max(0, room):] if r not in new]
+    kept = [r for r in kept if r not in lost]
+    return [*kept, *[r for r in new if r not in kept]], len(lost)
+
+
 def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs: dict[str, str]) -> dict[str, int]:
     """Into the series style when no person has set it (or the model set it before); returns what was kept."""
+    lost = 0
     style = load_style(conn, book_id)
     if not (style.is_default() or style.auto):
         return {"kept_human_style": 1}
@@ -154,7 +170,7 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
     for h in parsed.habits:
         cid = refs.get(h.ref)
         habit = source_form(h.habit_ja)  # the book's words, without a reading they were quoted with
-        if not cid or not habit or not h.render_zh.strip():
+        if cid not in names or not habit or not h.render_zh.strip():
             continue
         line = f"「{habit}」譯作「{h.render_zh.strip()}」" + (f"（{h.note.strip()}）" if h.note.strip() else "")
         voices[names[cid]] = (voices.get(names[cid], "") + "；" + line).lstrip("；")
@@ -162,7 +178,8 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
         honorifics = style.honorifics
         reason = style.honorifics_reason or parsed.honorifics_reason.strip()[:300]
         merged_voices = {**style.voices, **voices}
-        merged_rules = list(dict.fromkeys([*style.rules, *[r.strip() for r in parsed.rules if r.strip()]]))[:MAX_RULES]
+        merged_rules, lost = _series_rules(style.rules, [r.strip() for r in parsed.rules if r.strip()],
+                                           {refs[x] for x in parsed.drop_rules if x in refs and x.startswith("r")})
     else:
         honorifics = parsed.honorifics
         reason = parsed.honorifics_reason.strip()[:300]
@@ -171,7 +188,7 @@ def apply(conn: sqlite3.Connection, book_id: str, parsed: HouseStyleOutput, refs
     new = SeriesStyle(honorifics=honorifics, honorifics_reason=reason, rules=merged_rules,
                       voices=merged_voices, notes=style.notes, auto=True)
     save_style(conn, book_id, new)
-    return {"habits": len(parsed.habits), "rules": len(new.rules)}
+    return {"habits": len(parsed.habits), "rules": len(new.rules), **({"rules_dropped": lost} if lost else {})}
 
 
 def names_seen(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:

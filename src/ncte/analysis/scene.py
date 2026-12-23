@@ -586,7 +586,7 @@ def _relations_so_far(conn: sqlite3.Connection, book_id: str, before: int) -> di
         r_pos = (vols.get(r["book_id"], 1.0), int(r["since_ordinal"]))
         if r_pos >= hz:
             continue
-        if r["until_ordinal"] is not None and (vols.get(r["book_id"], 1.0), int(r["until_ordinal"])) < hz:
+        if (end := vis.relation_end(r, vols)) is not None and end < hz:
             continue
         for me, other, role in ((r["a_id"], r["b_id"], r["a_is"]), (r["b_id"], r["a_id"], r["b_is"])):
             if me in names and other in names:

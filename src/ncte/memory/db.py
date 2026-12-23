@@ -820,6 +820,9 @@ CREATE TABLE official_voice_examples (
 );
 CREATE INDEX idx_official_voice_char ON official_voice_examples(character_id);
 """),
+    (41, "a relation an earlier volume began can end in a later one (ADR-120)", """
+ALTER TABLE relations ADD COLUMN until_book_id TEXT;
+"""),
 ]
 # migrations that rebuild a table other tables refer to: run with foreign keys off (they cannot be switched inside a
 # transaction), checked before committing

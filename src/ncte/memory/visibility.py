@@ -60,6 +60,15 @@ def visible_characters(conn: sqlite3.Connection, book_id: str, upto: int) -> lis
     return sorted(rows, key=lambda r: _p(r, vols, "book_id", "known_from_ordinal"))
 
 
+def relation_end(r: sqlite3.Row, vols: dict[str, float]) -> tuple[float, int] | None:
+    """Where in the series a relation stops holding (None: it still does). A later volume may have ended it
+    (``until_book_id``, ADR-120); if that volume is gone, the end it placed is too."""
+    if r["until_ordinal"] is None:
+        return None
+    ended_in = r["until_book_id"] or r["book_id"]
+    return (vols[ended_in], int(r["until_ordinal"])) if ended_in in vols else None
+
+
 def visible_relations(conn: sqlite3.Connection, book_id: str, horizon: int | None) -> list[sqlite3.Row]:
     """Relations begun by ``horizon`` (None: end of this volume) and not yet replaced, across the series."""
     hz = pos(conn, book_id, horizon) if horizon is not None else (volume_of(conn, book_id), 1 << 62)
@@ -67,7 +76,7 @@ def visible_relations(conn: sqlite3.Connection, book_id: str, horizon: int | Non
     where, ids = scope_clause(conn, book_id)
     rows = [r for r in conn.execute(f"SELECT * FROM relations WHERE {where}", ids)
             if _p(r, vols, "book_id", "since_ordinal") <= hz
-            and (r["until_ordinal"] is None or _p(r, vols, "book_id", "until_ordinal") > hz)]
+            and ((end := relation_end(r, vols)) is None or end > hz)]
     return sorted(rows, key=lambda r: (_p(r, vols, "book_id", "since_ordinal"),
                                        r["book_id"], r["a_id"], r["b_id"], r["relation_zh"]))
 
@@ -285,11 +294,13 @@ def tell_apart(conn: sqlite3.Connection, book_id: str, cards: list[Any], upto: i
         if notes:
             hint["earlier_model_reading"] = list(dict.fromkeys(notes))[:TELL_APART_NOTES]
         rel: list[str] = []
+        vols = volumes(conn)
         for r in conn.execute(
-                "SELECT a_id, b_id, a_is, b_is, relation_zh, book_id, first_ordinal, NULL FROM relation_notes WHERE "
-                "a_id=? OR b_id=? UNION ALL SELECT a_id, b_id, a_is, b_is, relation_zh, book_id, since_ordinal, "
-                "until_ordinal FROM relations WHERE a_id=? OR b_id=?", (c["id"],) * 4):
-            if pos(conn, r[5], r[6]) > hz or (r[7] is not None and pos(conn, r[5], r[7]) <= hz):
+                "SELECT a_id, b_id, a_is, b_is, relation_zh, book_id, first_ordinal, NULL AS until_ordinal, NULL AS "
+                "until_book_id FROM relation_notes WHERE a_id=? OR b_id=? UNION ALL SELECT a_id, b_id, a_is, b_is, "
+                "relation_zh, book_id, since_ordinal, until_ordinal, until_book_id FROM relations WHERE a_id=? OR "
+                "b_id=?", (c["id"],) * 4):
+            if pos(conn, r[5], r[6]) > hz or ((end := relation_end(r, vols)) is not None and end <= hz):
                 continue  # not read yet, or replaced by then
             other, role = (r[1], r[2]) if r[0] == c["id"] else (r[0], r[3])
             if other in names and other != c["id"]:

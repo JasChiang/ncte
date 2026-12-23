@@ -401,7 +401,7 @@ def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
     # Volume 2 request includes existing_style from Volume 1
     req2, _ = house_style.request(conn, "b2")
     assert req2["existing_style"]["honorifics"] == "explicit"
-    assert req2["existing_style"]["rules"] == ["様一律譯作大人"]
+    assert req2["existing_style"]["rules"] == [{"ref": "r1", "rule": "様一律譯作大人"}]
     assert "カイト" in req2["existing_style"]["voices"]
 
     # Volume 2 apply keeps honorifics, merges rules (deduped), keeps Vol 1 voices alongside Vol 2 voices
@@ -431,3 +431,109 @@ def test_house_style_preserves_and_merges_across_volumes(tmp_path: Path):
     assert replaced.rules == ["新規則"]
     assert replaced.voices == {}
 
+
+
+def test_house_style_new_volume_rules_survive_a_full_list(tmp_path: Path):
+    """A series whose rules already fill the list still takes a later volume's own rules; the rules the model folds
+    into a new one (``drop_rules``) go, and nothing is dropped without being counted (ADR-120)."""
+    from ncte.analysis import house_style
+    from ncte.llm.schemas import HouseStyleOutput
+    from ncte.memory.style import SeriesStyle, load_style, save_style
+
+    conn = _setup_series_db(tmp_path)
+    old = [f"舊規則{i}" for i in range(1, 11)]
+    save_style(conn, "b1", SeriesStyle(rules=old, auto=True))
+    conn.commit()
+
+    req, refs = house_style.request(conn, "b2")
+    assert [r["rule"] for r in req["existing_style"]["rules"]] == old
+    ref_of = {r["rule"]: r["ref"] for r in req["existing_style"]["rules"]}
+    got = house_style.apply(conn, "b2", HouseStyleOutput.model_validate({
+        "honorifics": "natural", "rules": ["新規則一", "舊規則二改寫"], "drop_rules": [ref_of["舊規則2"], "r99"]}), refs)
+    rules = load_style(conn, "b2").rules
+    assert "新規則一" in rules and "舊規則二改寫" in rules
+    assert "舊規則2" not in rules
+    assert [r for r in old if r != "舊規則2"] == [r for r in rules if r.startswith("舊規則") and r != "舊規則二改寫"]
+    assert not got.get("rules_dropped")
+
+    # volume after volume: the newest volume's rules are always kept, the total stays bounded, the loss is reported
+    for k in range(3):
+        parsed = HouseStyleOutput.model_validate(
+            {"honorifics": "natural", "rules": [f"第{k}批規則{i}" for i in range(house_style.MAX_RULES)]})
+        _, refs = house_style.request(conn, "b2")
+        got = house_style.apply(conn, "b2", parsed, refs)
+        rules = load_style(conn, "b2").rules
+        assert set(parsed.rules) <= set(rules)
+        assert len(rules) <= house_style.MAX_SERIES_RULES
+    assert got["rules_dropped"] > 0
+
+
+def _rel_out(a: str, b: str, rel: str, a_is: str, b_is: str, ref: str, replaces: str | None = None) -> dict:
+    return {"a": a, "b": b, "relation": rel, "a_is": a_is, "b_is": b_is, "kind": "identity", "certainty": "explicit",
+            "facts": [ref], "known_from": ref, "reason": "r", "replaces": replaces}
+
+
+def test_later_volume_ends_an_earlier_volumes_relation(tmp_path: Path):
+    """婚約者 of volume 1 becomes 夫妻 in volume 2: from there on only 夫妻 goes to translation; before it, and in
+    volume 1, 婚約者 still holds (ADR-120)."""
+    from ncte.analysis import relations
+    from ncte.llm.schemas import RelationsOutput
+
+    conn = _setup_series_db(tmp_path)
+    _add_char(conn, "c_a", "b1", "アキ", "亞紀", 1)
+    _add_char(conn, "c_b", "b1", "レン", "蓮", 1)
+
+    def run(book: str, at: int, out: list[dict]) -> dict[str, int]:
+        lk = {"_chars": {"c1": "c_a", "c2": "c_b"}, "_ev": {"n1": ("note", 1, at)}, "_allowed": {"p1": {"n1"}},
+              "_pairs": {"p1": ("c_a", "c_b")}}
+        stats: dict[str, int] = {}
+        relations.apply(conn, book, [(RelationsOutput.model_validate({"relations": out}), lk)], stats=stats)
+        return stats
+
+    def names(book: str, at: int | None) -> list[str]:
+        return [r["relation_zh"] for r in vis.visible_relations(conn, book, at)]
+
+    vol1 = [_rel_out("c1", "c2", "婚約者", "未婚妻", "未婚夫", "n1")]
+    vol2 = [_rel_out("c1", "c2", "夫妻", "妻子", "丈夫", "n1", replaces="婚約者")]
+    run("b1", 2, vol1)
+    assert names("b2", None) == ["婚約者"]
+    run("b2", 20, vol2)
+    assert names("b2", None) == ["夫妻"]
+    assert names("b2", 19) == ["婚約者"]
+    assert names("b1", None) == ["婚約者"]  # the first volume does not know yet
+    assert [r["relation_zh"] for r in relations.visible(conn, "b1", 3)] == ["婚約者"]
+
+    run("b1", 2, vol1)  # reading volume 1 again keeps the end volume 2 found
+    assert names("b2", None) == ["夫妻"]
+    run("b2", 20, [])  # volume 2 read again without it: the end it placed goes too
+    assert names("b2", None) == ["婚約者"]
+    assert run("b2", 20, [_rel_out("c1", "c2", "夫妻", "妻子", "丈夫", "n1", replaces="宿敵")])["replaces_unmatched"] == 1
+
+
+def test_group_relation_stays_when_members_have_another_one(tmp_path: Path):
+    """主從 with a group is not replaced by each member being a 同學 of the same person: only the same relation
+    said of every member makes the group's redundant (ADR-120)."""
+    from ncte.analysis import relations
+    from ncte.llm.schemas import RelationsOutput
+
+    conn = _setup_series_db(tmp_path)
+    for cid, ja, zh in (("c_boss", "領主", "領主"), ("c_grp", "従者たち", "隨從們"), ("c_1", "ケン", "肯"),
+                        ("c_2", "タロウ", "太郎")):
+        _add_char(conn, cid, "b1", ja, zh, 1)
+    for m in ("c_1", "c_2"):
+        conn.execute("INSERT INTO group_members(group_id, member_id, book_id, reason, created_at) VALUES "
+                     "('c_grp', ?, 'b1', 'ev', '2026-01-01')", (m,))
+    conn.commit()
+    lk = {"_chars": {"c0": "c_boss", "cg": "c_grp", "c1": "c_1", "c2": "c_2"},
+          "_ev": {"n1": ("note", 1, 1), "n2": ("note", 2, 2), "n3": ("note", 3, 2)},
+          "_allowed": {"p1": {"n1"}, "p2": {"n2"}, "p3": {"n3"}},
+          "_pairs": {"p1": ("c_boss", "c_grp"), "p2": ("c_boss", "c_1"), "p3": ("c_boss", "c_2")}}
+
+    def run(rel: str, a_is: str, b_is: str) -> set[str]:
+        out = [_rel_out("c0", "cg", "主從", "主人", "隨從", "n1"), _rel_out("c0", "c1", rel, a_is, b_is, "n2"),
+               _rel_out("c0", "c2", rel, a_is, b_is, "n3")]
+        relations.apply(conn, "b1", [(RelationsOutput.model_validate({"relations": out}), lk)])
+        return {r["relation_zh"] for r in relations.visible(conn, "b1", 3) if "c_grp" in (r["a_id"], r["b_id"])}
+
+    assert run("同學", "同學", "同學") == {"主從"}
+    assert run("主僕", "主人", "隨從") == set()  # the same thing in other words: the member's role is the group's
