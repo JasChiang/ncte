@@ -270,7 +270,7 @@ function offExtractText(x) {
   return left ? ` 還有 ${left} 批沒問到（${x.stopped ? "已停止" : "達到預算上限"}），${n}；再按一次會從停下的地方接著做` : ` 完成：${n}`;
 }
 let offPoll = null;
-async function officialCard(id) {
+async function officialCard(id, wasRunning = false) {
   clearTimeout(offPoll);
   const box = $("#officialcard"); if (!box) return;
   let st;
@@ -304,13 +304,14 @@ async function officialCard(id) {
   if (ex) {
     ex.disabled = !!(st.extract && st.extract.running);
     ex.onclick = async () => {
-      try { await api(`book/${id}/official/extract`, {}); officialCard(id); }
+      try { await api(`book/${id}/official/extract`, {}); overviewView(id); }
       catch (e) { $("#offMsg").textContent = " 抽取失敗：" + e.message; }
     };
   }
   const halt = $("#offStop");
   if (halt) halt.onclick = async () => { await api("run/pause", {}); toast("會在目前這個請求完成後停止"); };
-  if (st.extract && st.extract.running) offPoll = setTimeout(() => officialCard(id), 3000);
+  if (st.extract && st.extract.running) offPoll = setTimeout(() => officialCard(id, true), 3000);
+  else if (wasRunning) overviewView(id);  // ended: the start card and the counts change too
 }
 async function runCard(id, o) {
   clearTimeout(poll);
