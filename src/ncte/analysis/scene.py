@@ -931,7 +931,7 @@ def apply_scene_analysis(conn: sqlite3.Connection, book_id: str, scene: sqlite3.
                 continue
             aliases = _aliases(nc, name)
             proposed_zh = nc.proposed_name_zh.strip()[:MAX_NAME_LEN] or None
-            # described first and named in the same scene (「長い銀髪の美しい女性」 … 「エレナ」, 『英雄』――レイド): the
+            # described first and named in the same scene (「長い銀髪の美しい女性」 … 「エレナ」, 『英雄』――ガルド): the
             # model marks the words it was introduced by as a description or a title and the name among the aliases;
             # the person is known by the name, the description stays an alias
             kinds = {source_form(k.ja): k.kind for k in nc.alias_kinds}
@@ -1034,7 +1034,7 @@ def apply_scene_analysis(conn: sqlite3.Connection, book_id: str, scene: sqlite3.
             shared = existing_alias.get(form, who) != who or bool(holders(form, str(who)))
             first = next(t for t in texts if t.id in ev)
             if of.kind == "name" and not shared and row["name_kind"] in NOT_A_NAME and not taken(form, str(who)):
-                # the person's name for a card known so far by a title or a description (『英雄』 then レイド・フリーデン):
+                # the person's name for a card known so far by a title or a description (『英雄』 then ガルド・ヴェルナー):
                 # the card is the name's from here, as when a name is revealed (the title stays an alias, the name is
                 # not shown before this scene)
                 gl = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",

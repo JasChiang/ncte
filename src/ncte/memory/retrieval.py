@@ -126,7 +126,7 @@ def memory_context(conn: sqlite3.Connection, book_id: str, *, scene: sqlite3.Row
     names = {cid: (v["name_zh"] or v["name_ja"]) for cid, v in views.items()}
     from .repository import readings_of
 
-    said = readings_of(conn, book_id)  # how the source annotates a name's reading (彩葉《いろは》)
+    said = readings_of(conn, book_id)  # how the source annotates a name's reading (小春《こはる》)
     present = []
     for c in chars:
         v = views[c["id"]]

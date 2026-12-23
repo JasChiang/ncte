@@ -282,7 +282,7 @@ def characters(conn: sqlite3.Connection, book: Book, *, series: bool = False) ->
         f"SELECT source_term, target_term FROM glossary WHERE {SERIES_SCOPE}", (book.id,))}
     from ..memory.repository import readings_of
 
-    said = readings_of(conn, book.id)  # readings the source annotates on a name (彩葉《いろは》)
+    said = readings_of(conn, book.id)  # readings the source annotates on a name (小春《こはる》)
     facts: dict[str, list[dict[str, Any]]] = defaultdict(list)
     from ..series import volume_of as _vol
     from ..series import volumes as _vols

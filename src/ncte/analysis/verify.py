@@ -32,6 +32,9 @@ MAX_ACTION_ITEMS = 40  # default for ``context.verify_action_items``
 ACTION_CHARS = 8000  # an action's passage: from a little before it to the end of its scene, at most this much
 MAX_ADDRESS_ITEMS = 300  # forms found by the program's string match (ADR-037)
 ADDRESS_LINES = 2  # lines shown per form
+# paragraphs a question shows: also those with nothing to translate, a wordless line (「…………」) being a turn of the talk
+# and sometimes the very line that is asked about
+SHOWN = "(translatable=1 OR kind='text')"
 
 
 def _names(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
@@ -52,7 +55,7 @@ def _window(conn: sqlite3.Connection, book_id: str, ordinal: int, full: set[int]
     """The paragraphs around ``ordinal``: the marked one (▶) and those in ``full`` (where cited evidence is) whole, the
     others by their opening — a clue late in a long paragraph is not cut off where the question is decided."""
     whole = {ordinal} | (full or set())
-    rows = conn.execute("SELECT ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 AND ordinal BETWEEN ? "
+    rows = conn.execute(f"SELECT ordinal, plain_text FROM units WHERE book_id=? AND {SHOWN} AND ordinal BETWEEN ? "
                         "AND ? ORDER BY ordinal", (book_id, ordinal - CONTEXT_UNITS, ordinal + CONTEXT_UNITS)).fetchall()
     return [("▶ " if r["ordinal"] == ordinal else "")
             + match_text(r["plain_text"])[:FULL_CHARS if r["ordinal"] in whole else AROUND_CHARS] for r in rows]
@@ -316,7 +319,7 @@ def _coded(conn: sqlite3.Connection, book_id: str, ordinals: list[int], mark: in
     """These paragraphs, each with a code (``codes``: code → unit id, shared by the whole item); the marked one whole,
     the others by their opening."""
     out: list[dict[str, str]] = []
-    for r in conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 AND "
+    for r in conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND {SHOWN} AND "
                           f"ordinal IN ({','.join('?' * len(ordinals))}) ORDER BY ordinal", (book_id, *ordinals)):
         code = next((k for k, v in codes.items() if v == r["id"]), None) or f"s{len(codes) + 1}"
         codes[code] = r["id"]
@@ -461,7 +464,7 @@ def action_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]
         present |= {(state.get("narration") or {}).get("narrator")}
         present |= {r[0] for r in conn.execute("SELECT DISTINCT speaker_id_nullable FROM utterances WHERE book_id=? AND "
                                                "scene_id=? AND speaker_id_nullable IS NOT NULL", (book_id, sc["id"]))}
-        rows = conn.execute("SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND scene_id=? AND translatable=1 "
+        rows = conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND scene_id=? AND {SHOWN} "
                             "ORDER BY ordinal", (book_id, sc["id"])).fetchall()
         at = {r["id"]: k for k, r in enumerate(rows)}
         names: dict[str, str] | None = None

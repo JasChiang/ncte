@@ -50,9 +50,9 @@ def test_native_prompt_uses_official_order_and_language():
 
 
 def test_ruby_words_are_intact_and_original_readings_are_still_visible():
-    original = "⟦1⟧骨\ufff9董\ufffaとう\ufffb品と強敵《とも》と《亡雄の旅団》。⟦/1⟧"
+    original = "⟦1⟧骨\ufff9董\ufffaとう\ufffb品と強敵《とも》と《夜明けの旅団》。⟦/1⟧"
     source, context = native_source(original, "前の段落")
-    assert source == "⟦1⟧骨董品と強敵と《亡雄の旅団》。⟦/1⟧"
+    assert source == "⟦1⟧骨董品と強敵と《夜明けの旅団》。⟦/1⟧"
     assert "董《とう》" in context and "強敵《とも》" in context
     assert context.startswith("前の段落\n")
 

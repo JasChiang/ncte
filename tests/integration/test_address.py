@@ -219,16 +219,16 @@ def test_a_title_talked_about_or_ones_own_is_not_a_way_of_calling(conn, cfg, fix
     from ncte.memory.repository import upsert_character
 
     book, _ = import_book(conn, cfg, fixtures["basic"])
-    hero = upsert_character(conn, book.id, "レイド", name_zh="雷德", aliases=[], unit_id="u", ordinal=1, origin="t")[0]
-    sage = upsert_character(conn, book.id, "エルリア", name_zh="艾爾莉雅", aliases=[], unit_id="u", ordinal=1, origin="t")[0]
-    ids = {"call": upsert(conn, book.id, hero, sage, "エルリア", ordinal=2, unit_id=None, origin="llm", certainty="explicit"),
+    hero = upsert_character(conn, book.id, "ガルド", name_zh="加爾德", aliases=[], unit_id="u", ordinal=1, origin="t")[0]
+    sage = upsert_character(conn, book.id, "セリーヌ", name_zh="瑟琳", aliases=[], unit_id="u", ordinal=1, origin="t")[0]
+    ids = {"call": upsert(conn, book.id, hero, sage, "セリーヌ", ordinal=2, unit_id=None, origin="llm", certainty="explicit"),
            "about": upsert(conn, book.id, hero, sage, "賢者", ordinal=3, unit_id=None, origin="llm", certainty="explicit"),
            "own": upsert(conn, book.id, hero, hero, "英雄", ordinal=4, unit_id=None, origin="llm", certainty="explicit")}
     row = {k: conn.execute("SELECT * FROM address_terms WHERE id=?", (v,)).fetchone() for k, v in ids.items()}
     set_usage(conn, book.id, row["about"], "mention", "談論")
     assert [k for k, r in row.items() if calls_by(conn, r)] == ["call"]
     req, _ = house_style.request(conn, book.id)
-    assert req["address_forms"] == ["エルリア×1"]
+    assert req["address_forms"] == ["セリーヌ×1"]
 
 
 def test_a_form_the_model_says_is_talk_about_someone_is_not_a_call(conn, cfg, fixtures):

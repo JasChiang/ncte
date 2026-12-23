@@ -415,13 +415,13 @@ def test_given_name_decision_reaches_the_full_name(conn, cfg, fixtures):
 
     book, _ = import_book(conn, cfg, fixtures["basic"])
     us = _units(conn, book.id)
-    cid = upsert_character(conn, book.id, "ノエル・ランメル", name_zh="諾艾兒·朗梅爾", aliases=["ノエル"],
+    cid = upsert_character(conn, book.id, "ノエル・ベルモン", name_zh="諾艾兒·貝爾蒙", aliases=["ノエル"],
                            unit_id=us[0]["id"], ordinal=us[0]["ordinal"], origin="t")[0]
-    for ja, zh in (("ノエル", "諾艾兒"), ("ノエル・ランメル", "諾艾兒·朗梅爾"), ("ノエル商会", "諾艾兒商會")):
+    for ja, zh in (("ノエル", "諾艾兒"), ("ノエル・ベルモン", "諾艾兒·貝爾蒙"), ("ノエル商会", "諾艾兒商會")):
         ensure_glossary(conn, book.id, ja, zh, category="character", origin="t", first_unit_id=us[0]["id"])
     payload = {"names": [{"ref": "ノエル", "ja": "ノエル", "zh": "諾艾兒", "category": "character", "count": 9}],
                "address": []}
-    for i, (ja, zh, origin) in enumerate((("ノエル様", "諾艾兒大人", "llm"), ("ランメル学院長", "朗梅爾學院長", "llm"),
+    for i, (ja, zh, origin) in enumerate((("ノエル様", "諾艾兒大人", "llm"), ("ベルモン学院長", "貝爾蒙學院長", "llm"),
                                           ("ノエルちゃん", "諾艾兒醬", "human"))):
         conn.execute("INSERT INTO address_terms(book_id, speaker_id, addressee_id, form_ja, form_zh, zh_origin, origin, "
                      "certainty, first_ordinal, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -429,12 +429,12 @@ def test_given_name_decision_reaches_the_full_name(conn, cfg, fixtures):
     naming.apply_naming(conn, book.id, payload, NamingOutput.model_validate(
         {"names": [{"ref": "ノエル", "zh": "諾艾兒", "reason": "", "alternatives": [{"zh": "艾莉絲", "reason": ""}]}]}))
     pid = next(p["id"] for p in naming.pending(conn, book.id, include_done=True) if p["ref"] == "ノエル")
-    naming.decide(conn, book.id, pid, "艾莉潔")
-    assert conn.execute("SELECT display_name_zh FROM characters WHERE id=?", (cid,)).fetchone()[0] == "艾莉潔·朗梅爾"
-    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='ノエル・ランメル'").fetchone()[0] == "艾莉潔·朗梅爾"
-    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='ノエル商会'").fetchone()[0] == "艾莉潔商會"
+    naming.decide(conn, book.id, pid, "諾雅")
+    assert conn.execute("SELECT display_name_zh FROM characters WHERE id=?", (cid,)).fetchone()[0] == "諾雅·貝爾蒙"
+    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='ノエル・ベルモン'").fetchone()[0] == "諾雅·貝爾蒙"
+    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='ノエル商会'").fetchone()[0] == "諾雅商會"
     addr = dict(conn.execute("SELECT form_ja, form_zh FROM address_terms").fetchall())
-    assert addr == {"ノエル様": "艾莉潔大人", "ランメル学院長": "朗梅爾學院長", "ノエルちゃん": "諾艾兒醬"}  # a person's choice stays
+    assert addr == {"ノエル様": "諾雅大人", "ベルモン学院長": "貝爾蒙學院長", "ノエルちゃん": "諾艾兒醬"}  # a person's choice stays
 
 
 def test_family_name_change_reaches_address_forms(conn, cfg, fixtures):

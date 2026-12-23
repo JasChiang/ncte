@@ -809,7 +809,7 @@ def impression_at(conn: sqlite3.Connection, character_id: str, upto: int | None,
 
 def pair_relations(conn: sqlite3.Connection, book_id: str, a: str, b: str, names: dict[str, str],
                    at: int | None = None) -> list[str]:
-    """How two people are related, as read (「席爾法德是艾恩的祖父」), for tasks that render how one addresses the other.
+    """How two people are related, as read (「羅蘭是艾登的祖父」), for tasks that render how one addresses the other.
     ``at``: as of that paragraph (begun by then and not yet replaced); None: the relations in force now."""
     from .visibility import visible_relations
 

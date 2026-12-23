@@ -355,7 +355,7 @@ def link(conn: sqlite3.Connection, book_id: str, term: str, target: str, form_ty
                         quote=quote, ordinal=ordinal)
             return "asked"
         if origin != "human" and (word := shared_word(conn, book_id, term, target)) is not None:
-            # An ambiguous form (「しまちゃん」 was used for both sisters, 「母上」 by two children for two mothers)
+            # An ambiguous form (「ちーちゃん」 was used for both sisters, 「母上」 by two children for two mothers)
             # must not fuse two established entities or two cards – merge_into moves every form of the term's entity.
             # The form is recorded as *shared* (it may refer to either); merging stays a decision of the model's
             # second look or a human (ncte names link)

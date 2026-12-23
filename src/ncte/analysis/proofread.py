@@ -82,7 +82,7 @@ def chunks(conn: sqlite3.Connection, book_id: str, unit_ids: set[str] | None = N
             out.append(cur)
             cur = []
         href = r["resource_href"]
-        # the source as written: 《》 may be a reading (漢字《かな》) or the author's own brackets (「…、《亡雄の旅団》」);
+        # the source as written: 《》 may be a reading (漢字《かな》) or the author's own brackets (「…、《夜明けの旅団》」);
         # stripping it would make the translation look like it added words
         item: dict[str, Any] = {"unit_id": r["id"], "ja": r["plain_text"], "zh": as_exported(t),
                                 "_tid": t["id"], "_at": r["ordinal"], "_href": r["resource_href"]}  # program only

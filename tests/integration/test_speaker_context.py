@@ -464,3 +464,16 @@ def test_called_as_counts_uses_by_story_position_across_the_series(conn, cfg, fi
     for _ in range(5):  # volume 2, at an ordinal smaller than this scene's
         _observe(conn, b2.id, sera, kaito, "カイちゃん", v2)
     assert "カイちゃん" not in before and top() == before
+
+
+def test_a_second_look_at_a_wordless_line_shows_that_line(conn, cfg, fixtures):
+    """「…………」 has nothing to translate, and the question about who is silent left the very line out (real books: the
+    model answered that the line it was asked about was not there)."""
+    book, _, _, u, sc = _book(conn, cfg, fixtures)
+    mina, _, _ = _cards(conn, book.id, u)
+    _text(conn, u, 3, "「…………」")
+    conn.execute("UPDATE units SET translatable=0, skip_reason='no_letters' WHERE id=?", (u[3]["id"],))
+    _read(conn, book.id, sc[0], [_line(u[3]["id"], mina)])
+    conn.execute("UPDATE utterances SET notes_json=? WHERE unit_id=?", (json.dumps(["(to look at)"]), u[3]["id"]))
+    item = next(i for i in verify.collect(conn, book.id) if i["kind"] == "speaker")
+    assert "▶ 「…………」" in item["context"]

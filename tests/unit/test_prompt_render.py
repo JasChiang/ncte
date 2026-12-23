@@ -397,8 +397,8 @@ def test_reading_in_one_request_carries_the_same_rules_as_the_two_steps():
 
 
 def test_a_house_rule_about_a_form_of_address_says_whom_it_is_about():
-    """「安達さん」 is said to Adachi's mother and, jokingly, to Adachi: an unscoped rule turned the classmate's line into
-    「安達女士」. The editor names whom such a rule is about and leaves a form used for different people to the
+    """A surname with 「さん」 is said to a girl's mother and, jokingly, to the girl: an unscoped rule turned the
+    classmate's line into 「…女士」. The editor names whom such a rule is about and leaves a form used for different people to the
     translator; the translator applies a rule only to its person, and who calls whom what wins over it."""
     rules = load_prompt("house_style").text.split("- `rules`：")[1]
     assert "寫明它指的是誰" in rules and "同一個寫法在書中用來稱呼不同的人時" in rules

@@ -40,8 +40,8 @@ class OpenRouterConfig(_Strict):
     # "codex": the user's ChatGPT plan through the Codex CLI (`codex exec`), no key, nothing billed (ADR-071)
     # "agy": the Antigravity CLI raw-model proxy (`agy -p`, ADR-082) — disabled (ADR-105/117): Google's policy
     # prohibits repurposing the Antigravity harness as an external loop's raw model proxy.
-    # "agy_agent": Antigravity Translation Agent (ADR-118): runs unmodified `agy -p` with its full native agent
-    # environment, skills and `ncte` MCP tools in phase-scoped sessions (no tool stripping, no raw model proxy).
+    # "agy_agent": Antigravity Translation Agent (ADR-118): runs unmodified `agy -p` in phase-scoped sessions that
+    # take and answer tasks through the `ncte` MCP tools, apart from everything else on the computer (ADR-120).
     # "gemini": the Gemini API (Google AI Studio key, GEMINI_API_KEY), billed by Google per use (ADR-105)
     provider: Literal["openrouter", "fal", "claude", "agent", "local", "codex", "agy", "agy_agent", "gemini"] = "claude"
     base_url: str = "https://openrouter.ai/api/v1"
@@ -230,11 +230,14 @@ class Config(_Strict):
 
 PROVIDERS = ("openrouter", "fal", "claude", "codex", "gemini", "local", "agy_agent")  # what NCTE_LLM_PROVIDER and the settings page choose
 
-# ADR-105: the Antigravity CLI is not offered. Google's Antigravity FAQ (a developer-forum reply of
+# ADR-105: the Antigravity CLI as a plain model source (``agy/…``) is not offered. Google's Antigravity FAQ (a developer-forum reply of
 # 2026-10-16, author's role not shown, says the FAQ is the current policy): headless `agy -p` is only for your own scripts and CI; wrapping it in third-party applications is not
 # supported under consumer plans and can lead to suspension. NCTE is such an application. The adapter stays (its tests
 # build it directly); choosing it anywhere (NCTE_LLM_PROVIDER, an ``agy/…`` step model, cross-proofreading) stops before
 # any request with this message.
+# ADR-117/118 (2026-12): the terms now allow running the unmodified CLI and extending it by MCP and skills, and still
+# forbid the raw model proxy; they do not say how a program that starts `agy -p` for the user counts. ``agy_agent`` is
+# offered on that reading, which the settings page and the README tell the user is ours.
 AGY_DISABLED = ("The direct Antigravity CLI (agy) raw-model provider is disabled: Google's Antigravity Terms of Service "
                 "and Antigravity FAQ (https://antigravity.google/terms, https://antigravity.google/docs/faq/) permit "
                 "running the unmodified CLI (`agy -p`) and MCP/skills, but prohibit repurposing the Antigravity harness "

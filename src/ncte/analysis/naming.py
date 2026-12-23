@@ -418,8 +418,8 @@ def flag_collisions(conn: sqlite3.Connection, book_id: str) -> int:
 
 
 def _set_full_names(conn: sqlite3.Connection, book_id: str, term: str, old_zh: str, zh: str) -> None:
-    """A given name decided alone (ノエル) also changes the full names that contain it (ノエル・ランメル
-    諾艾兒·朗梅爾 → 諾艾爾·朗梅爾, ノルデン魔法王国): unconfirmed glossary entries and character display names."""
+    """A given name decided alone (ノエル) also changes the full names that contain it (ノエル・ベルモン
+    諾艾兒·貝爾蒙 → 諾艾爾·貝爾蒙, ノルデン魔法王国): unconfirmed glossary entries and character display names."""
     if not old_zh or old_zh == zh:
         return
 

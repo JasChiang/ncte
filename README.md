@@ -22,6 +22,7 @@ NCTE 把日文 EPUB 小說翻成臺灣繁體中文，主要是輕小說。
 
 > **Google Antigravity（`agy`）的合規用法：請走 MCP + Skill，不當後端代理**
 > - Google 最新的 [Antigravity 條款](https://antigravity.google/terms) 與 [常見問題](https://antigravity.google/docs/faq/) 允許在個人電腦上執行未修改的 `agy -p` 與 MCP／Skill，但明確禁止把 Antigravity harness 改造成外部迴圈或推論後端的「raw model proxy」。
+> - 條款沒有明文說到「由另一個程式（像 NCTE）代為啟動 `agy -p`」算哪一種。NCTE 的做法是只啟動未修改的 `agy`、由它自己透過 MCP 領題作答；這是我們對條款的理解，不是 Google 的保證。介意帳號風險的話，請用其他來源。
 > - 因此 NCTE 維持停用直接把 `agy` 當成模型後端的 `NCTE_LLM_PROVIDER=agy`；若要用 Antigravity 翻譯，請改走官方支援的 MCP 模式：`agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp`（搭配本 repo 內建的 `.agents/skills/ncte-translate`），讓 `agy` 本體自主呼叫 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 完成翻譯。
 > - 若要讓 NCTE 直接發 API 呼叫 Gemini，請選 **Gemini API（Google AI Studio 金鑰）**。
 
@@ -303,13 +304,13 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 - 如果中途額度重置，會從 0 重新累加。
 
 ### 讓 agent 自己回答（Antigravity `agy`／Claude Code／Codex + MCP）
-- **Antigravity（`agy`，合規無灰線）**：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
+- **Antigravity（`agy`）**（條款說明見最上方）：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
   ```bash
   agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
   ```
   本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以：
-  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。
-  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only]`，或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
+  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。每個 `agy` 工作對話都在空的暫存資料夾裡執行，只能領題、交卷和讀題目檔，不能執行指令、寫檔、上網或讀 `.env`。
+  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only] [--cross-proofread codex/gpt-6.1-sol]`（最後一項讓 Codex 用另一家的模型再校一輪，會用到 ChatGPT 方案的額度；網頁在「設定 → 交叉校稿」選），或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
 - **Claude Code／Codex**：
   - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
   - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。

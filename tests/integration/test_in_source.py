@@ -198,7 +198,7 @@ _AS_READ: dict[Any, Any] = {  # what each check keeps of words the book gives as
 
 @pytest.mark.parametrize("check", list(_AS_READ), ids=[c.__name__ for c in _AS_READ])
 def test_a_reading_is_the_books_words_too(book, check):
-    """Words the book gives only as a reading (〝下級精霊《ローエレメンタル》〟) are found in the text read with its readings
+    """Words the book gives only as a reading (〝上級精霊《ハイエレメンタル》〟) are found in the text read with its readings
     and kept as given (ADR-101)."""
     conn, book_id, scene, ids = book
     assert check(conn, book_id, scene, ids, READING) == _AS_READ[check]
@@ -215,7 +215,7 @@ def test_the_same_name_quoted_with_and_without_its_reading_is_one_person_across_
 
 
 def test_the_authors_own_brackets_are_text(book):
-    assert source_form("《亡雄の旅団》") == "《亡雄の旅団》"
+    assert source_form("《夜明けの旅団》") == "《夜明けの旅団》"
     assert source_form("《はじまり》の歌") == "《はじまり》の歌"  # a title the author wrote in kana is not a reading
     assert in_source("、《はじまり》の歌", "空に、《はじまり》の歌が")
     assert not in_source("《はじまり》の歌", "空に、の歌が")
