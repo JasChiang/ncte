@@ -83,6 +83,19 @@ def test_only_a_used_up_window_is_waited_for(monkeypatch):
     assert agy_driver._quota_wait_seconds(None, "m") > 3 * 3600
 
 
+def test_the_plans_usage_is_read_from_what_agy_answers(tmp_path: Path):
+    """The shape of agy 1.6.2: the numbers are under ``command.data``; read from the top, there never were any."""
+    answer = {"status": "SUCCESS", "response": "…", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.47, "reset_time": "2026-12-24T14:52:14Z"},
+            {"window": "5h", "remaining_fraction": 0.02, "reset_time": "2026-12-23T07:17:45Z"}]}]}}}
+    exe = tmp_path / "agy"
+    exe.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(answer)}\nEOF\n")
+    exe.chmod(0o755)
+    usage = agy_driver._read_quota(str(exe), "gemini-4-hydrogen-medium")
+    assert usage is not None and usage["windows"]["5h"]["used"] == 0.98
+
+
 @pytest.mark.parametrize(("workers", "takes"), [(2, False), (5, False), (3, True)])
 def test_sessions_that_never_answer_end_the_run(tmp_path: Path, workers: int, takes: bool):
     """They end at different times, so one was always running: the run never stopped, and each was the plan's quota."""

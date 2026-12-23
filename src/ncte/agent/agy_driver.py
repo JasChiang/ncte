@@ -253,8 +253,9 @@ def _read_quota(binary: str | None, model: str) -> dict[str, Any] | None:
                               capture_output=True, text=True, timeout=30)
         if proc.returncode != 0 or not (proc.stdout or "").strip():
             return None
-        return plan_usage(json.loads(proc.stdout), model)
-    except (OSError, subprocess.SubprocessError, ValueError):
+        out = json.loads(proc.stdout)
+        return plan_usage((out.get("command") or {}).get("data") or {}, model)
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         return None
 
 
