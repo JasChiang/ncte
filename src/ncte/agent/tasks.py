@@ -41,6 +41,21 @@ def strip_fence(text: str) -> str:
     return m.group(1) if m else text.strip()
 
 
+def _claim_info(claim: Path) -> tuple[float, str]:
+    """Read (timestamp, owner) from a claim file; compatible with legacy timestamp-only files."""
+    try:
+        lines = claim.read_text(encoding="utf-8").splitlines()
+        taken = float(lines[0]) if lines else 0.0
+        owner = lines[1].strip() if len(lines) > 1 else ""
+        return taken, owner
+    except (OSError, ValueError):
+        return 0.0, ""
+
+
+def _write_claim(claim: Path, now: float, owner: str | None) -> str:
+    return f"{now}\n{owner}" if owner else str(now)
+
+
 _PH_OPEN_RE = re.compile(r"⟦(\d+)(/?)⟧")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -187,24 +202,29 @@ class TaskQueue:
         answered = {p.stem for p in (self.root / "answers").glob("*.json")}
         return sorted(p.stem for p in (self.root / "tasks").glob("*.json") if p.stem not in answered)
 
-    def release_claims(self) -> int:
-        """Delete claim files for currently open tasks so the next session can pick them up immediately."""
+    def open_unclaimed(self, *, now: float | None = None) -> list[str]:
+        """Open tasks not currently held by an active claim."""
+        now = time.time() if now is None else now
+        return [tid for tid in self.open_tasks() if not self._is_claimed(tid, now)]
+
+    def release_claims(self, *, owner: str | None = None) -> int:
+        """Delete claim files for open tasks (all, or only those owned by ``owner``)."""
         removed = 0
         for tid in self.open_tasks():
             claim = self.root / "claims" / tid
-            if claim.exists():
-                claim.unlink(missing_ok=True)
-                removed += 1
+            if not claim.exists():
+                continue
+            if owner is not None and _claim_info(claim)[1] != owner:
+                continue
+            claim.unlink(missing_ok=True)
+            removed += 1
         return removed
 
     def _is_claimed(self, tid: str, now: float) -> bool:
         claim = self.root / "claims" / tid
         if not claim.exists():
             return False
-        try:
-            taken = float(claim.read_text() or 0)
-        except (OSError, ValueError):
-            taken = 0.0
+        taken, _ = _claim_info(claim)
         return (now - taken) < RECLAIM_SECONDS
 
     def peek_next(self, *, now: float | None = None) -> Task | None:
@@ -216,7 +236,7 @@ class TaskQueue:
         return None
 
     def claim_next(self, *, now: float | None = None, phase: str | None = None,
-                   scene_id: str | None = None) -> Task | None:
+                   scene_id: str | None = None, owner: str | None = None) -> Task | None:
         now = time.time() if now is None else now
         for tid in self.open_tasks():
             if phase is not None or scene_id is not None:
@@ -229,18 +249,16 @@ class TaskQueue:
                 if scene_id is not None and cand.scene_id != scene_id:
                     continue
             claim = self.root / "claims" / tid
+            payload = _write_claim(claim, now, owner)
             try:
                 fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(now).encode())
+                os.write(fd, payload.encode("utf-8"))
                 os.close(fd)
             except FileExistsError:
-                try:
-                    taken = float(claim.read_text() or 0)
-                except (OSError, ValueError):
-                    taken = 0.0
+                taken, _ = _claim_info(claim)
                 if now - taken < RECLAIM_SECONDS:
                     continue
-                claim.write_text(str(now))  # an abandoned claim
+                claim.write_text(payload, encoding="utf-8")  # an abandoned claim
             return self.load(tid)
         return None
 
@@ -318,9 +336,9 @@ class TaskQueue:
             "qa_findings": qa_findings,
         }
 
-    def submit(self, tid: str, text: str) -> list[str]:
-        """Check the answer against the stage's schema; write it only when it passes. Returns the problems found
-        (empty: accepted). The engine checks it again (unit ids, counts) and may send a corrected task."""
+    def submit(self, tid: str, text: str, *, check_qa: bool = False) -> list[str]:
+        """Check the answer against the stage's schema (and alignment/blocking QA when ``check_qa=True`` on
+        ``translate`` tasks); write it only when it passes. Returns the problems found (empty: accepted)."""
         from ..llm.schemas import output_model
 
         if not (self.root / "tasks" / f"{tid}.json").exists():
@@ -329,6 +347,18 @@ class TaskQueue:
             return [f"{tid} is already answered"]
         task = self.load(tid)
         body = strip_fence(text)
+        if check_qa and task.stage.split(":", 1)[0] == "translate":
+            res = self.check_draft(tid, text)
+            if not res["ok"]:
+                problems = [*res["schema_errors"], *res["alignment_errors"]]
+                problems.extend(
+                    f"[{f['severity']}/{f['type']}] {f['unit_id']}: {f['evidence']}"
+                    for f in res["qa_findings"] if f["severity"] in ("error", "high")
+                )
+                return problems or ["draft failed QA check"]
+            _write(self.root / "answers" / f"{tid}.json", json.dumps({"text": body, "at": time.time()}, ensure_ascii=False))
+            (self.root / "claims" / tid).unlink(missing_ok=True)
+            return []
         try:
             data = json.loads(body)
         except json.JSONDecodeError as exc:

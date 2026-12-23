@@ -1517,3 +1517,14 @@ open workspace/eval/<timestamp>/report.html
     - `memory/retrieval.py`、`translation/orchestrator.py`：新增 `wordplay_for()` 支援跨集防劇透的 `reader_notes` 檢索——本段 `unit_id` 必帶；先前已揭露且詞長 ≥ 2 的筆記若在當前批次重現則附 `earlier_note: True`（省略 `note` 以免重複加註腳，且排除已知角色名／別名避免主角諧音梗洗版）。
     - `analysis/house_style.py`、`prompts/house_style/v1.md`：多卷系列（偵測到較早卷）時請求帶入 `existing_style`，`apply()` 保留既有 `honorifics`、合併 `voices`（不洗掉前卷角色口癖）與去重合併 `rules`；單書／首卷重跑維持原本覆寫語意。
     - 測試：擴充 `tests/unit/test_note_structure.py`（共 9 項）。
+- `agy_agent` 零品質風險提速三項（2026-12-22）：
+  - 範圍僅限 `src/ncte/agent/`、`src/ncte/cli_agent.py`、`src/ncte/gui/runner.py` 與 `skills/ncte-translate/`（含 `.agents/skills/`），**不影響**其他 provider。
+  - `ncte_submit` 單次輸出整合 QA 門檻（`agent/tasks.py`、`agent/mcp_server.py`、`agent/agy_driver.py`）：`TaskQueue.submit(..., check_qa=False)` 新增 `check_qa` 參數（`ncte_submit` 預設 `True`），對 `translate` 任務直接執行 schema、`unit_id` 對齊與阻斷性程式 QA 檢查，通過即收卷、未通過才退回問題清單；移除 `session_prompt()` 內強制先呼叫 `ncte_check_draft` 的雙重 JSON 輸出步驟（保留 `ncte_check_draft` 供選用乾檢）。
+  - 按階段分批減少冷啟動（`agent/agy_driver.py`）：`drive_queue()` 不再逐場綁定 `scene_id` 重啟對話，改按階段分批並以 `_phase_cap()` 控制每輪上限（`translate` ≤ 6、`read` ≤ 8、其餘 `max_tasks`）。
+  - 多 Worker 並發與 claim 隔離（`agent/tasks.py`、`agent/agy_driver.py`、`agent/runner.py`、`cli_agent.py`、`gui/runner.py`）：
+    - claim 檔改記錄 `(timestamp, owner)`（相容舊版單行時間戳），`claim_next(owner=...)` 與 `release_claims(owner=...)` 確保多 worker 互不誤釋放認領鎖；`ncte_next_task` 在僅指定 `phase` 時先認領同階段任務再判斷 `phase_done`。
+    - `drive_queue(..., workers=1)` 支援多執行緒並發啟動獨立 `agy -p` 對話（僅在有多筆未認領任務時啟動額外 worker，共用額度等待與 fatal/退避重試）；`ncte agent agy` 新增 `--workers`（預設 `2`，範圍 `1–6`）並同步調高 `max_concurrency`。
+  - 測試與實機測速：
+    - `tests/integration/test_agent.py` 新增 `test_submit_check_qa_owner_claims_and_parallel_workers`（共 10 項全過）。
+    - `ruff check src tests`、`mypy src`（108 source files）通過；完整離線 `pytest` 全數通過（非 GUI `1,061 passed, 2 skipped` ＋ GUI `27 passed` = `1,088 passed, 2 skipped`）。
+    - `tests/fixtures/basic.epub` 實機測速（`gemini-4-hydrogen-medium --workers 2`）：**5 分 05 秒**完成全書 50 單元／30 請求（9 sessions，`translate` 平均 18.1s，`sum_latency=364.6s` vs 牆鐘 `305.2s`），`0` 失敗、`0` `needs_review`、`EPUBCheck 5.4.0 passed`、`acceptance: OK`（無 SQLite 鎖衝突或 MCP 錯誤）。

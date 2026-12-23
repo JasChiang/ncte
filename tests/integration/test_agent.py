@@ -221,3 +221,92 @@ def test_file_backed_tasks_phase_boundary_and_check_draft(tmp_path: Path, monkey
         {"translations": [{"unit_id": "u1", "translated_text": "⟦1⟧米娜⟦/1⟧笑了。"}]}))
     assert ok["ok"] is True and ok["schema_errors"] == [] and ok["alignment_errors"] == []
     assert not (q.root / "answers" / f"{t1}.json").exists()
+
+
+def test_submit_check_qa_owner_claims_and_parallel_workers(tmp_path: Path, monkeypatch):
+    pytest.importorskip("mcp")
+    from ncte.agent import agy_driver, mcp_server
+
+    # 1. ncte_submit(..., check_qa=True) rejects blocking QA / alignment errors in one step and accepts when clean
+    q = TaskQueue(tmp_path / "qa")
+    src = "⟦1⟧ミナ⟦/1⟧は笑った。"
+    inp = json.dumps({"scene_id": "s_000_01", "units": [{"unit_id": "u1", "source": src}],
+                      "glossary": [{"source_term": "ミナ", "target_term": "米娜", "verified": True}]},
+                     ensure_ascii=False)
+    tid = q.put(stage="translate", model="agent/model",
+                messages=[{"role": "system", "content": "規則"}, {"role": "user", "content": inp}],
+                schema={"type": "object"}, id_codes={})
+    bad_miss = mcp_server.ncte_submit(str(q.root.parent), tid, json.dumps({"translations": []}))
+    assert bad_miss["accepted"] is False and bad_miss["problems"]
+    assert not (q.root / "answers" / f"{tid}.json").exists()
+
+    bad_ph = mcp_server.ncte_submit(str(q.root.parent), tid, json.dumps(
+        {"translations": [{"unit_id": "u1", "translated_text": "米奈们笑了。"}]}))
+    assert bad_ph["accepted"] is False
+    joined = " ".join(bad_ph["problems"])
+    assert "placeholder_error" in joined and "glossary_mismatch" in joined and "non_taiwan_glyph" in joined
+    assert not (q.root / "answers" / f"{tid}.json").exists()
+
+    good = mcp_server.ncte_submit(str(q.root.parent), tid, json.dumps(
+        {"translations": [{"unit_id": "u1", "translated_text": "⟦1⟧米娜⟦/1⟧笑了。"}]}))
+    assert good["accepted"] is True and good["problems"] == []
+    assert (q.root / "answers" / f"{tid}.json").exists()
+
+    # 2. Worker-owned claims isolate release_claims(owner=...)
+    q2 = TaskQueue(tmp_path / "own")
+    a = q2.put(stage="translate", model="agent/model",
+               messages=[{"role": "system", "content": "r"}, {"role": "user", "content": json.dumps({"scene_id": "s1"})}],
+               schema=None, id_codes={})
+    b = q2.put(stage="translate", model="agent/model",
+               messages=[{"role": "system", "content": "r"}, {"role": "user", "content": json.dumps({"scene_id": "s2"})}],
+               schema=None, id_codes={})
+    assert q2.claim_next(owner="w1").id == a
+    assert q2.claim_next(owner="w2").id == b
+    assert q2.open_unclaimed() == []
+    assert q2.release_claims(owner="w1") == 1
+    assert q2.open_unclaimed() == [a]  # w2's claim is untouched
+    assert q2.release_claims() == 1
+    assert q2.open_unclaimed() == [a, b]
+
+    # 3. Multi-worker drive_queue overlaps 2 parallel sessions and does not pin scene_id
+    q3 = TaskQueue(tmp_path / "par")
+    for idx in (1, 2):
+        q3.put(stage="translate", model="agent/model",
+               messages=[{"role": "system", "content": "r"},
+                         {"role": "user", "content": json.dumps(
+                             {"scene_id": f"s_000_0{idx}", "units": [{"unit_id": f"u{idx}", "source": "a"}]})}],
+               schema=None, id_codes={})
+    engine_done = threading.Event()
+    stop = threading.Event()
+    both_entered = threading.Barrier(2, timeout=5.0)
+    seen_scenes: list[str | None] = []
+    seen_workers: set[str] = set()
+    lock = threading.Lock()
+
+    def parallel_session(workspace: Path, *, model: str, phase: str, scene_id: str | None,
+                         max_tasks: int, stop: threading.Event, cwd=None, worker: str = "") -> dict:
+        with lock:
+            seen_scenes.append(scene_id)
+            seen_workers.add(worker)
+        t = TaskQueue(workspace).claim_next(phase=phase, owner=worker)
+        assert t is not None
+        both_entered.wait()  # proves both workers run concurrently
+        assert TaskQueue(workspace).submit(t.id, json.dumps({"translations": [{"unit_id": "u", "translated_text": "好"}]})) == []
+        if not TaskQueue(workspace).open_tasks():
+            engine_done.set()
+        return {"status": "SUCCESS", "done": 1}
+
+    sessions = agy_driver.drive_queue(
+        tmp_path / "par", model="m", engine_done=engine_done, stop=stop,
+        max_tasks_per_session=6, session_fn=parallel_session, workers=2,
+    )
+    assert len(sessions) == 2
+    assert seen_scenes == [None, None]  # no per-scene pinning churn
+    assert seen_workers == {"w1", "w2"}
+    assert not TaskQueue(tmp_path / "par").open_tasks()
+
+    # 4. session_prompt drops mandatory ncte_check_draft double-JSON call
+    prompt = agy_driver.session_prompt(tmp_path / "par", "translate", max_tasks=6, worker="w1")
+    assert "ncte_check_draft" not in prompt
+    assert 'worker="w1"' in prompt
+

@@ -8,6 +8,7 @@ spoiler visibility, schema validation and programmatic QA.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
@@ -90,24 +91,34 @@ def agy_agent_status() -> dict[str, Any]:
     return {"agy": exe, "mcp": mcp_ok, "ready": bool(exe) and (mcp_ok is not False)}
 
 
+def _phase_cap(phase: str, max_tasks: int) -> int:
+    if phase == "translate":
+        return min(max_tasks, 6)
+    if phase == "read":
+        return min(max_tasks, 8)
+    return max_tasks
+
+
 def session_prompt(workspace: Path, phase: str, *, scene_id: str | None = None,
-                   max_tasks: int = MAX_TASKS_PER_SESSION) -> str:
-    """Concise prompt instructing unmodified ``agy`` to act as a phase/scene-scoped Translation Agent (ADR-119)."""
+                   max_tasks: int = MAX_TASKS_PER_SESSION, worker: str | None = None) -> str:
+    """Concise prompt instructing unmodified ``agy`` to act as a phase-scoped Translation Agent (ADR-119)."""
     ws = str(workspace.resolve())
     label = _PHASE_LABEL.get(phase, phase)
     scope = f"phase `{phase}`" + (f", scene `{scene_id}`" if scene_id else "")
     next_args = f'workspace="{ws}", wait_seconds=5.0, compact=True, phase="{phase}"'
     if scene_id:
         next_args += f', scene_id="{scene_id}"'
-    qa_step = (
-        "   - For `translate` tasks, call `ncte_check_draft(workspace=\"" + ws + "\", task_id=..., output=...)` "
-        "before submitting; fix any `schema_errors`, `alignment_errors`, or `error`/`high` QA findings first.\n"
-        if phase == "translate" else ""
+    if worker:
+        next_args += f', worker="{worker}"'
+    submit_note = (
+        f"   - Call `ncte_submit(workspace=\"{ws}\", task_id=..., output=...)` directly (for `translate` tasks it "
+        "automatically validates schema, `unit_id` alignment, and blocking programmatic QA in one step); if "
+        "`accepted` is false, fix every listed problem and resubmit.\n"
     )
     return (
         f"You are NCTE's Translation Agent working on {scope} ({label}) in workspace `{ws}`.\n"
-        "Follow the `ncte-translate` skill and use the `ncte` MCP tools (`ncte_next_task`, `ncte_check_draft`, "
-        "`ncte_submit`) together with your native `read_file` tool:\n"
+        "Follow the `ncte-translate` skill and use the `ncte` MCP tools (`ncte_next_task`, `ncte_submit`) "
+        "together with your native `read_file` tool:\n"
         f"1. Loop up to {max_tasks} tasks in this session:\n"
         f"   - Call `ncte_next_task({next_args})`.\n"
         "   - If `phase_done` is true, or if `task_id` is null and `engine_alive` is false, stop immediately.\n"
@@ -115,9 +126,7 @@ def session_prompt(workspace: Path, phase: str, *, scene_id: str | None = None,
         "twice in this session), and read `input_file` and `schema_file` with `read_file`.\n"
         "   - Answer ONLY from the provided input (never leak spoilers or invent facts) with ONE valid JSON object "
         "matching the schema.\n"
-        f"{qa_step}"
-        f"   - Call `ncte_submit(workspace=\"{ws}\", task_id=..., output=...)`; if `accepted` is false, fix every "
-        "listed problem and resubmit.\n"
+        f"{submit_note}"
         "2. Stop cleanly once this scope is done, you hit the cap, or the run completes. "
         "Do not call `ncte_export`; briefly summarize how many tasks you submitted."
     )
@@ -126,12 +135,12 @@ def session_prompt(workspace: Path, phase: str, *, scene_id: str | None = None,
 def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | None = None,
                     binary: str | None = None, max_tasks: int = MAX_TASKS_PER_SESSION,
                     timeout: int = SESSION_TIMEOUT_SECONDS, stop: threading.Event | None = None,
-                    cwd: Path | None = None) -> dict[str, Any]:
+                    cwd: Path | None = None, worker: str | None = None) -> dict[str, Any]:
     """Launch ONE unmodified ``agy -p`` Translation Agent session and wait for it (respecting ``stop``)."""
     exe = binary or agy_binary()
     if not exe:
         raise NCTEError("找不到 agy 指令；請先安裝並登入 Antigravity CLI。")
-    prompt = session_prompt(workspace, phase, scene_id=scene_id, max_tasks=max_tasks)
+    prompt = session_prompt(workspace, phase, scene_id=scene_id, max_tasks=max_tasks, worker=worker)
     args = [exe, "--model", model, "--dangerously-skip-permissions",
             "--print-timeout", f"{max(60, timeout)}s", "--output-format", "json", "-p", prompt]
     work_dir = str((cwd or Path.cwd()).resolve())
@@ -219,6 +228,14 @@ def _sleep_interruptible(seconds: float, stop: threading.Event, engine_done: thr
         time.sleep(min(1.0, remaining))
 
 
+def _accepts_worker(session_fn: Callable[..., dict[str, Any]]) -> bool:
+    try:
+        params = inspect.signature(session_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "worker" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Event,
                 stop: threading.Event, log: Callable[[str], None] = lambda _: None,
                 max_tasks_per_session: int = MAX_TASKS_PER_SESSION,
@@ -226,61 +243,193 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                 cwd: Path | None = None,
                 sleep_fn: Callable[[float], None] | None = None,
                 quota_wait_fn: Callable[[str], float] | None = None,
-                retry_waits: tuple[float, ...] = DEFAULT_RETRY_WAITS) -> list[dict[str, Any]]:
-    """Run phase-scoped unmodified ``agy -p`` Translation Agent sessions until the engine finishes or ``stop`` is set."""
+                retry_waits: tuple[float, ...] = DEFAULT_RETRY_WAITS,
+                workers: int = 1) -> list[dict[str, Any]]:
+    """Run phase-scoped unmodified ``agy -p`` Translation Agent sessions until the engine finishes or ``stop`` is set.
+
+    When ``workers > 1``, spawns up to ``workers`` concurrent sessions only when multiple unclaimed tasks exist,
+    keeping worker claims isolated so parallel stages (translate, proofread, reader, post_read) overlap safely."""
     q = TaskQueue(workspace)
     ws_path = Path(workspace).expanduser().resolve()
     sessions: list[dict[str, Any]] = []
     empty_runs = 0
     consecutive_errors = 0
+    pass_worker = _accepts_worker(session_fn)
     q.release_claims()
-    while not engine_done.is_set() and not stop.is_set():
-        pending = q.open_tasks()
-        if not pending:
-            time.sleep(0.25)
-            continue
-        first = q.load(pending[0])
-        phase = phase_of(first.stage)
-        scene_id = first.scene_id if phase in ("read", "translate") else None
-        answered_before = len(list((q.root / "answers").glob("*.json")))
-        scope = f"「{_PHASE_LABEL.get(phase, phase)}」" + (f" / 場景 {scene_id}" if scene_id else "")
-        log(f"Antigravity Translation Agent（{model}）：啟動{scope}工作對話…")
-        res = session_fn(ws_path, model=model, phase=phase, scene_id=scene_id,
-                         max_tasks=max_tasks_per_session, stop=stop, cwd=cwd)
-        q.release_claims()
-        sessions.append({"phase": phase, "scene_id": scene_id, **res})
-        answered_after = len(list((q.root / "answers").glob("*.json")))
-        delta = answered_after - answered_before
-        log(f"Antigravity Translation Agent：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
-        if stop.is_set() or engine_done.is_set():
-            break
-        if delta > 0:
-            empty_runs = 0
-            consecutive_errors = 0
-            continue
-        has_error = res.get("status") == "ERROR" or bool(res.get("error"))
-        if has_error:
-            kind = _classify_error(res)
-            err = res.get("error") or "Antigravity Agent 發生錯誤"
-            if kind == "fatal":
+
+    def _call_session(phase: str, worker_id: str | None) -> dict[str, Any]:
+        kw: dict[str, Any] = {
+            "model": model,
+            "phase": phase,
+            "scene_id": None,
+            "max_tasks": _phase_cap(phase, max_tasks_per_session),
+            "stop": stop,
+            "cwd": cwd,
+        }
+        if worker_id is not None and pass_worker:
+            kw["worker"] = worker_id
+        return session_fn(ws_path, **kw)
+
+    def _answered_count() -> int:
+        return len(list((q.root / "answers").glob("*.json")))
+
+    if workers <= 1:
+        while not engine_done.is_set() and not stop.is_set():
+            pending = q.open_tasks()
+            if not pending:
+                time.sleep(0.25)
+                continue
+            first = q.load(pending[0])
+            phase = phase_of(first.stage)
+            answered_before = _answered_count()
+            scope = f"「{_PHASE_LABEL.get(phase, phase)}」"
+            log(f"Antigravity Translation Agent（{model}）：啟動{scope}工作對話…")
+            res = _call_session(phase, None)
+            q.release_claims()
+            sessions.append({"phase": phase, "scene_id": None, **res})
+            delta = _answered_count() - answered_before
+            log(f"Antigravity Translation Agent：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
+            if stop.is_set() or engine_done.is_set():
+                break
+            if delta > 0:
+                empty_runs = 0
+                consecutive_errors = 0
+                continue
+            has_error = res.get("status") == "ERROR" or bool(res.get("error"))
+            if has_error:
+                kind = _classify_error(res)
+                err = res.get("error") or "Antigravity Agent 發生錯誤"
+                if kind == "fatal":
+                    stop.set()
+                    raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
+                if kind == "quota":
+                    wait = quota_wait_fn(model) if quota_wait_fn else _quota_wait_seconds(None, model)
+                    log(f"Antigravity 額度暫時用盡，等待 {int(wait)} 秒後自動續跑…（{err[:160]}）")
+                    _sleep_interruptible(wait, stop, engine_done, sleep_fn)
+                    continue
+                if consecutive_errors < len(retry_waits):
+                    wait = retry_waits[consecutive_errors]
+                    consecutive_errors += 1
+                    log(f"Antigravity 暫時錯誤，等待 {int(wait)} 秒後重試（第 {consecutive_errors}/{len(retry_waits)} 次）：{err[:160]}")
+                    _sleep_interruptible(wait, stop, engine_done, sleep_fn)
+                    continue
                 stop.set()
                 raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
-            if kind == "quota":
-                wait = quota_wait_fn(model) if quota_wait_fn else _quota_wait_seconds(None, model)
-                log(f"Antigravity 額度暫時用盡，等待 {int(wait)} 秒後自動續跑…（{err[:160]}）")
-                _sleep_interruptible(wait, stop, engine_done, sleep_fn)
+            empty_runs += 1
+            if empty_runs >= MAX_EMPTY_SESSIONS:
+                err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+                stop.set()
+                raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
+        return sessions
+
+    lock = threading.Lock()
+    running: dict[str, tuple[threading.Thread, str, str]] = {}  # worker_id -> (thread, phase, reserved_tid)
+    done_results: list[tuple[str, str, int, dict[str, Any]]] = []
+    fatal_err: NCTEError | None = None
+    pause_until = 0.0
+    worker_seq = 0
+
+    def _worker_body(worker_id: str, phase: str) -> None:
+        before = _answered_count()
+        try:
+            res = _call_session(phase, worker_id)
+        except BaseException as exc:  # pragma: no cover - defensive
+            res = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            q.release_claims(owner=worker_id)
+        after = _answered_count()
+        with lock:
+            done_results.append((worker_id, phase, max(0, after - before), res))
+
+    try:
+        while not engine_done.is_set() and not stop.is_set():
+            # Drain completed worker sessions
+            with lock:
+                finished = list(done_results)
+                done_results.clear()
+            for wid, phase, delta, res in finished:
+                info = running.pop(wid, None)
+                if info is not None:
+                    info[0].join(timeout=1.0)
+                if not running:
+                    q.release_claims()
+                sessions.append({"phase": phase, "scene_id": None, "worker": wid, **res})
+                log(f"Antigravity Translation Agent [{wid}]：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
+                if stop.is_set() or engine_done.is_set():
+                    continue
+                if delta > 0:
+                    empty_runs = 0
+                    consecutive_errors = 0
+                    continue
+                has_error = res.get("status") == "ERROR" or bool(res.get("error"))
+                if has_error:
+                    kind = _classify_error(res)
+                    err = res.get("error") or "Antigravity Agent 發生錯誤"
+                    if kind == "fatal":
+                        fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
+                        stop.set()
+                        break
+                    if kind == "quota":
+                        wait = quota_wait_fn(model) if quota_wait_fn else _quota_wait_seconds(None, model)
+                        log(f"Antigravity 額度暫時用盡，等待 {int(wait)} 秒後自動續跑…（{err[:160]}）")
+                        pause_until = max(pause_until, time.monotonic() + wait)
+                        continue
+                    if consecutive_errors < len(retry_waits):
+                        wait = retry_waits[consecutive_errors]
+                        consecutive_errors += 1
+                        log(f"Antigravity 暫時錯誤，等待 {int(wait)} 秒後重試（第 {consecutive_errors}/{len(retry_waits)} 次）：{err[:160]}")
+                        pause_until = max(pause_until, time.monotonic() + wait)
+                        continue
+                    fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
+                    stop.set()
+                    break
+                if not running:
+                    empty_runs += 1
+                    if empty_runs >= MAX_EMPTY_SESSIONS:
+                        err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
+                        fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
+                        stop.set()
+                        break
+            if fatal_err is not None or stop.is_set() or engine_done.is_set():
+                break
+            now_mono = time.monotonic()
+            if pause_until > now_mono:
+                _sleep_interruptible(min(1.0, pause_until - now_mono), stop, engine_done, sleep_fn)
+                if sleep_fn is not None:
+                    pause_until = 0.0
                 continue
-            if consecutive_errors < len(retry_waits):
-                wait = retry_waits[consecutive_errors]
-                consecutive_errors += 1
-                log(f"Antigravity 暫時錯誤，等待 {int(wait)} 秒後重試（第 {consecutive_errors}/{len(retry_waits)} 次）：{err[:160]}")
-                _sleep_interruptible(wait, stop, engine_done, sleep_fn)
-                continue
-            stop.set()
-            raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
-        empty_runs += 1
-        if empty_runs >= MAX_EMPTY_SESSIONS:
-            err = "Antigravity Agent 沒有提交任何答案（請確認已執行 `agy mcp add ncte` 與登入狀態）"
-            stop.set()
-            raise NCTEError(f"Antigravity Translation Agent 停止：{err}")
+            if len(running) < workers:
+                reserved = {rt for _, _, rt in running.values()}
+                unclaimed = [tid for tid in q.open_unclaimed() if tid not in reserved]
+                for tid in unclaimed:
+                    if len(running) >= workers:
+                        break
+                    try:
+                        cand = q.load(tid)
+                    except (OSError, ValueError):
+                        continue
+                    phase = phase_of(cand.stage)
+                    worker_seq += 1
+                    wid = f"w{(worker_seq - 1) % workers + 1}"
+                    while wid in running:
+                        worker_seq += 1
+                        wid = f"w{(worker_seq - 1) % workers + 1}"
+                    scope = f"「{_PHASE_LABEL.get(phase, phase)}」"
+                    log(f"Antigravity Translation Agent（{model}）[{wid}]：啟動{scope}工作對話…")
+                    t = threading.Thread(target=_worker_body, args=(wid, phase), daemon=True, name=f"ncte-agy-{wid}")
+                    running[wid] = (t, phase, tid)
+                    t.start()
+            time.sleep(0.2)
+    finally:
+        for wid, (t, _, _) in list(running.items()):
+            t.join(timeout=10.0)
+            q.release_claims(owner=wid)
+        with lock:
+            for wid, phase, delta, res in done_results:
+                sessions.append({"phase": phase, "scene_id": None, "worker": wid, **res})
+                log(f"Antigravity Translation Agent [{wid}]：本輪完成 {delta} 題（status={res.get('status', 'ok')}）")
+            done_results.clear()
+        q.release_claims()
+    if fatal_err is not None:
+        raise fatal_err
     return sessions

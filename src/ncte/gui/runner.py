@@ -171,9 +171,11 @@ class Runner:
 
                 def drive() -> None:
                     try:
+                        n_workers = max(1, cfg.openrouter.max_concurrency) if self.agy_session_fn is None else 1
                         agy_driver.drive_queue(ws.root, model=cfg.openrouter.agy_agent_model,
                                                engine_done=engine_done, stop=stop_ev,
-                                               log=self.log.append, session_fn=session_fn)
+                                               log=self.log.append, session_fn=session_fn,
+                                               workers=n_workers)
                     except BaseException as exc:
                         driver_err.append(exc)
                         stop_ev.set()

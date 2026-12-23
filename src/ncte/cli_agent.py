@@ -58,6 +58,8 @@ def agent_agy(
     limit_units: Annotated[int | None, typer.Option("--limit-units", help="Only the first N body units")] = None,
     read_only: Annotated[bool, typer.Option("--read-only", help="Build series memory only and stop before translating")] = False,
     max_tasks: Annotated[int, typer.Option("--max-tasks", help="Max tasks per Antigravity agent session")] = 12,
+    workers: Annotated[int, typer.Option("--workers", min=1, max=6,
+                                         help="Concurrent Antigravity agent sessions for parallel stages")] = 2,
     resume: Annotated[bool, typer.Option("--resume", help="Continue the existing run in this workspace")] = False,
 ) -> None:
     """Run NCTE with Antigravity (`agy -p` + MCP) as phase-scoped Translation Agent sessions (ADR-118)."""
@@ -85,10 +87,12 @@ def agent_agy(
     def engine() -> None:
         try:
             if resume:
-                result.update(runner.serve(workspace, run_id=rid, stop=stop, log=typer.echo))
+                result.update(runner.serve(workspace, run_id=rid, max_concurrency=max(2, workers),
+                                           stop=stop, log=typer.echo))
             else:
                 result.update(runner.serve(workspace, epub_path, limit=limit_units,
-                                           read_only=read_only, stop=stop, log=typer.echo))
+                                           read_only=read_only, max_concurrency=max(2, workers),
+                                           stop=stop, log=typer.echo))
         except BaseException as exc:
             err.append(exc)
         finally:
@@ -98,7 +102,7 @@ def agent_agy(
     t.start()
     try:
         sessions = agy_driver.drive_queue(workspace, model=model, engine_done=done, stop=stop,
-                                          log=typer.echo, max_tasks_per_session=max_tasks)
+                                          log=typer.echo, max_tasks_per_session=max_tasks, workers=workers)
     except KeyboardInterrupt:
         stop.set()
         t.join(timeout=10)

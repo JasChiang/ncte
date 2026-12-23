@@ -40,26 +40,34 @@ def ncte_start(epub_path: str, workspace: str, limit_units: int | None = None,
 
 @server.tool()
 def ncte_next_task(workspace: str, wait_seconds: float = 5.0, compact: bool = False,
-                   phase: str | None = None, scene_id: str | None = None) -> dict[str, Any]:
+                   phase: str | None = None, scene_id: str | None = None,
+                   worker: str | None = None) -> dict[str, Any]:
     """Take the next task: stage, instructions (system prompt), input (JSON) and output schema.
     With ``compact=True``, returns file paths (rules_file, input_file, schema_file) so agents can read them via
     native file tools without repeating shared rules. With ``phase``/``scene_id``, stops cleanly with
-    ``phase_done: True`` (without claiming) when the next open task belongs to another phase or scene."""
+    ``phase_done: True`` (without claiming) when no matching task is open and another phase/scene is waiting."""
     from .agy_driver import phase_of
 
     q = TaskQueue(workspace)
     deadline = time.monotonic() + max(0.0, min(wait_seconds, 30.0))
     while True:
-        if phase is not None or scene_id is not None:
+        if scene_id is not None:
             nxt = q.peek_next()
             if nxt is not None:
                 nphase = phase_of(nxt.stage)
-                if (phase is not None and nphase != phase) or (scene_id is not None and nxt.scene_id != scene_id):
+                if (phase is not None and nphase != phase) or nxt.scene_id != scene_id:
                     return {"task_id": None, "phase_done": True, "next_phase": nphase,
                             "next_scene_id": nxt.scene_id, "engine_alive": True}
-        t = q.claim_next(phase=phase, scene_id=scene_id)
+        t = q.claim_next(phase=phase, scene_id=scene_id, owner=worker)
         if t is not None:
             return t.for_agent_files() if compact else t.for_agent()
+        if phase is not None and scene_id is None:
+            nxt = q.peek_next()
+            if nxt is not None:
+                nphase = phase_of(nxt.stage)
+                if nphase != phase:
+                    return {"task_id": None, "phase_done": True, "next_phase": nphase,
+                            "next_scene_id": nxt.scene_id, "engine_alive": True}
         st = runner.status(workspace)
         if not st.get("engine_alive", False) or time.monotonic() >= deadline:
             return {"task_id": None, "status": st.get("status"), "run_status": st.get("run_status"),
@@ -75,9 +83,10 @@ def ncte_check_draft(workspace: str, task_id: str, output: str) -> dict[str, Any
 
 
 @server.tool()
-def ncte_submit(workspace: str, task_id: str, output: str) -> dict[str, Any]:
-    """Submit the answer (one JSON object as text). Returns the problems to fix when it does not fit the schema."""
-    problems = TaskQueue(workspace).submit(task_id, output)
+def ncte_submit(workspace: str, task_id: str, output: str, check_qa: bool = True) -> dict[str, Any]:
+    """Submit the answer (one JSON object as text). For ``translate`` tasks, validates schema, ``unit_id``
+    alignment and blocking programmatic QA in one step when ``check_qa=True``."""
+    problems = TaskQueue(workspace).submit(task_id, output, check_qa=check_qa)
     return {"accepted": not problems, "problems": problems}
 
 

@@ -26,9 +26,9 @@ agy --model gemini-4-hydrogen-medium -p \
 
 Available MCP tools (`ncte mcp`):
 - `ncte_start(epub_path, workspace, limit_units=None, read_only=False)` — import the EPUB and start the background engine (`read_only=True` stops after reading + naming to build series memory).
-- `ncte_next_task(workspace, wait_seconds=5.0, compact=False, phase=None, scene_id=None)` — claim the next task. With `compact=True`, returns file paths (`rules_file`, `input_file`, `schema_file`) to read via native `read_file` without repeating shared rules. With `phase`/`scene_id`, returns `phase_done: True` (without claiming) when the next open task belongs to another phase or scene.
-- `ncte_check_draft(workspace, task_id, output)` — dry-run check a draft JSON answer (schema, `unit_id` alignment, placeholders & programmatic QA) before calling `ncte_submit`.
-- `ncte_submit(workspace, task_id, output)` — submit ONE JSON object as text; if `accepted` is false, fix the listed `problems` and resubmit.
+- `ncte_next_task(workspace, wait_seconds=5.0, compact=False, phase=None, scene_id=None, worker=None)` — claim the next task. With `compact=True`, returns file paths (`rules_file`, `input_file`, `schema_file`) to read via native `read_file` without repeating shared rules. With `phase`/`scene_id`, returns `phase_done: True` (without claiming) when no matching task is open and another phase/scene is waiting.
+- `ncte_check_draft(workspace, task_id, output)` — optional dry-run check for a draft JSON answer (schema, `unit_id` alignment, placeholders & programmatic QA).
+- `ncte_submit(workspace, task_id, output, check_qa=True)` — submit ONE JSON object as text; for `translate` tasks it automatically validates schema, `unit_id` alignment, and blocking programmatic QA in one step, so you do not need to call `ncte_check_draft` first. If `accepted` is false, fix the listed `problems` and resubmit.
 - `ncte_status(workspace)` — check run status and open tasks.
 - `ncte_export(workspace, output_path)` — rebuild and validate the translated EPUB.
 - `ncte_stop(workspace)` / `ncte_resume(workspace)` — pause or resume a run.

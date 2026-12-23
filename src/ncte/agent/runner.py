@@ -15,7 +15,7 @@ from .client import MODEL_ID, AgentClient
 from .tasks import TaskQueue
 
 
-def engine_config(workspace: str | Path) -> Any:
+def engine_config(workspace: str | Path, *, max_concurrency: int | None = None) -> Any:
     """NCTE's configuration for an agent run: the workspace and the agent as the only model. The engine's defaults,
     not an ncte.yaml or .env from wherever the agent happens to be; steps think at medium, the judging ones at high."""
     from ..config import Config
@@ -30,12 +30,15 @@ def engine_config(workspace: str | Path) -> Any:
     o.stage_models = {}
     o.temperature = None
     o.reasoning_effort = "medium"
+    if max_concurrency is not None:
+        o.max_concurrency = max(1, max_concurrency)
     o.per_book_budget_usd = 1e9  # nothing is billed through the engine
     return cfg
 
 
 def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: str | None = None,
           limit: int | None = None, run_id: str | None = None, read_only: bool = False,
+          max_concurrency: int | None = None,
           stop: threading.Event | None = None, log: Any = None) -> dict[str, Any]:
     """Blocking: run (or resume) a translation with the agent as the model. Returns the run's summary."""
     from ..library import resolve_book
@@ -44,7 +47,7 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
     from ..workspace import Workspace
 
     queue = TaskQueue(workspace)
-    cfg = engine_config(workspace)
+    cfg = engine_config(workspace, max_concurrency=max_concurrency)
     ws = Workspace(cfg)
     say = log or (lambda m: None)
     try:
@@ -52,6 +55,8 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
             conn = ws.find_run(run_id)
             row, cfg, opts = load_run(conn, run_id)
             cfg.app.workspace = str(Path(workspace).expanduser().resolve())
+            if max_concurrency is not None:
+                cfg.openrouter.max_concurrency = max(1, max_concurrency)
             book = resolve_book(conn, row["book_id"])
         else:
             if book_ref:
