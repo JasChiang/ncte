@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import pytest
 
-from ncte.agent import agy_driver
+from ncte.agent import agy_driver, runner
 from ncte.agent.tasks import TaskQueue
 from ncte.config import AGY_AGENT_MODEL, load_config
 from ncte.gui.runner import Runner
@@ -130,11 +130,13 @@ def test_gui_agy_agent_runs_phase_sessions_and_pauses_cleanly(tmp_path, monkeypa
     monkeypatch.setattr(agy_driver, "agy_agent_status",
                         lambda: {"agy": "/usr/local/bin/agy", "mcp": True, "ready": True})
     phases_seen: list[str] = []
+    alive: list[bool | None] = []
     fake_model = FakeLLM(models=["agent/gemini-4-hydrogen-medium"], responders=RESPONDERS)
 
     def fake_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
                      scene_id=None, cwd=None):
         phases_seen.append(phase)
+        alive.append(runner.status(workspace).get("engine_alive"))  # what a session is told: false ends it at a gap
         q = TaskQueue(workspace)
         done = 0
         while done < max_tasks and not stop.is_set():
@@ -181,6 +183,9 @@ def test_gui_agy_agent_runs_phase_sessions_and_pauses_cleanly(tmp_path, monkeypa
         assert "translate" in phases_seen
         _, ov2 = call(f"/api/book/{bid}/overview")
         assert ov2["translated"] > 0
+        assert alive and all(alive)
+        after = runner.status(tmp_path / "ws")
+        assert after["status"] == "stopped" and not after.get("engine_alive")
     finally:
         httpd.shutdown()
         httpd.server_close()

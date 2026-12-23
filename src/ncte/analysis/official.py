@@ -23,7 +23,7 @@ from ..epub.matter import story_hrefs
 from ..epub.parser import load_epub, sha256_file
 from ..epub.reassemble import extract_all_units
 from ..epub.units import PH_RE, match_text
-from ..errors import NCTEError
+from ..errors import LLMError, NCTEError
 from ..library import Book
 from ..llm.base import LLMClient, StructuredMode
 from ..llm.prompt_loader import load_prompt
@@ -34,12 +34,17 @@ from ..memory.repository import FINDABLE, set_official_glossary
 from ..qa.rules import term_in_text
 from ..qa.typeset import halfwidth
 from ..series import SERIES_SCOPE
+from .split_read import call_in_parts
 
 _QUOTE_OPEN = ("「", "『", "“", '"')
 _KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_QUOTE_RE = re.compile(r"「(?:[^「」]|「[^「」]*」)*」|“[^”]*”")  # a spoken line, with a quote inside it
 _ANCHOR_RE = re.compile(r"[0-9A-Za-z]+")
 ALIGN_MIN_SCORE = 0.45
 GAP_PENALTY = 0.38
+# the share of aligned paragraphs that fit well (0.75 and up): 69–78% for a book beside its own translation, at most 27%
+# beside another part of the story or another book (six books, 2026-12-23)
+FITS_WELL, SAME_VOLUME_SHARE = 0.75, 0.5
 
 
 @dataclass(frozen=True)
@@ -215,6 +220,7 @@ def align_official_epub(conn: sqlite3.Connection, book_id: str, zh_epub: str | P
         voices = refresh_official_voice_examples(conn, book_id)
     return {
         "book_id": book_id,
+        "doubtful": bool(pairs) and sum(p.score >= FITS_WELL for p in pairs) < SAME_VOLUME_SHARE * len(pairs),
         "official_title": title,
         "ja_units": len(ja_units),
         "zh_units": len(zh_units),
@@ -227,8 +233,8 @@ def refresh_official_voice_examples(conn: sqlite3.Connection, book_id: str, *, m
     """Populate representative official dialogue lines per character from ``utterances`` × ``official_alignments``."""
     conn.execute("DELETE FROM official_voice_examples WHERE book_id=?", (book_id,))
     rows = conn.execute(
-        "SELECT ut.speaker_id_nullable AS cid, ut.unit_id, u.ordinal, ut.quote_text, ut.status, "
-        "oa.zh_text, oa.score "
+        "SELECT ut.speaker_id_nullable AS cid, ut.unit_id, u.ordinal, ut.quote_text, ut.quote_index, ut.status, "
+        "(SELECT COUNT(*) FROM utterances x WHERE x.unit_id=ut.unit_id) AS quotes, oa.zh_text, oa.score "
         "FROM utterances ut "
         "JOIN units u ON u.id=ut.unit_id "
         "JOIN official_alignments oa ON oa.book_id=ut.book_id AND oa.unit_id=ut.unit_id "
@@ -238,7 +244,14 @@ def refresh_official_voice_examples(conn: sqlite3.Connection, book_id: str, *, m
         (book_id,),
     ).fetchall()
     by_char: dict[str, list[sqlite3.Row]] = {}
+    lines: dict[tuple[str, int], str] = {}
     for r in rows:
+        # the character's own line: in a paragraph with someone else's, or with narration, the Chinese one at the same
+        # place — when both sides have as many; else which is whose cannot be told and the paragraph gives no example
+        zh = _QUOTE_RE.findall(PH_RE.sub("", r["zh_text"]))
+        if len(zh) != r["quotes"] or not 0 <= r["quote_index"] < len(zh):
+            continue
+        lines[(r["unit_id"], r["quote_index"])] = zh[r["quote_index"]]
         by_char.setdefault(str(r["cid"]), []).append(r)
 
     inserted = 0
@@ -262,7 +275,8 @@ def refresh_official_voice_examples(conn: sqlite3.Connection, book_id: str, *, m
             cur = conn.execute(
                 "INSERT OR IGNORE INTO official_voice_examples"
                 "(book_id, character_id, unit_id, ordinal, ja_text, zh_text, created_at) VALUES (?,?,?,?,?,?,?)",
-                (book_id, cid, r["unit_id"], int(r["ordinal"]), match_text(r["quote_text"]), r["zh_text"], now),
+                (book_id, cid, r["unit_id"], int(r["ordinal"]), match_text(r["quote_text"]),
+                 lines[(r["unit_id"], r["quote_index"])], now),
             )
             inserted += cur.rowcount
     return inserted
@@ -291,6 +305,14 @@ def _char_lookup(conn: sqlite3.Connection, book_id: str) -> tuple[list[dict[str,
     return chars, lookup
 
 
+def _times(conn: sqlite3.Connection, book_id: str, ja: str, zh: str) -> int:
+    """In how many aligned paragraphs of the series the two are found together."""
+    zh_h = halfwidth(zh)
+    return sum(zh_h in halfwidth(r[1]) and (term_in_text(ja, m) or ja in m) for r in conn.execute(
+        f"SELECT u.plain_text, oa.zh_text FROM official_alignments oa JOIN units u ON u.id=oa.unit_id WHERE oa.{SERIES_SCOPE} "
+        "AND instr(oa.zh_text, ?) > 0", (book_id, zh)) if (m := match_text(r[0])))
+
+
 def apply_official_extract(conn: sqlite3.Connection, book_id: str, out: OfficialExtractOutput,
                            pair_map: dict[str, tuple[int, str, str]], *,
                            edition_title: str = "") -> dict[str, int]:
@@ -311,6 +333,10 @@ def apply_official_extract(conn: sqlite3.Connection, book_id: str, out: Official
             stats["names_rejected"] += 1
             continue
         note = item.note.strip() or default_note
+        now = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? AND origin='official'",
+                           (book_id, ja)).fetchone()
+        if now is not None and now[0] != zh and _times(conn, book_id, ja, zh) <= _times(conn, book_id, ja, now[0]):
+            continue  # one paragraph's nickname (or a paragraph set beside the wrong one) does not replace the name
         if set_official_glossary(conn, book_id, ja, zh, category=item.category,
                                  first_unit_id=item.unit_id, note=note):
             stats["names_applied"] += 1
@@ -404,6 +430,16 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
               "address_rejected": 0, "voice_examples": 0, "chunks_left": 0}
     mode: StructuredMode = cast(StructuredMode, pricing.structured_mode)
     starts = range(0, len(rows), max(1, chunk_size))
+
+    def ask(part: dict[str, Any]) -> Any:
+        nonlocal mode
+        out, _, mode = call_structured(client, recorder, stage="official_extract", model=use_model, prompt=prompt,
+                                       payload=part, mode=mode, cfg=cfg, est_cost=0.0,
+                                       unit_ids=[p["unit_id"] for p in part["pairs"]])
+        return out
+
+    refused: list[str] = []  # paragraphs the content filter does not let through
+    in_a_row = 0
     status = "interrupted"  # until it has asked everything: also when a request fails, and the next time goes on
     with Transaction(conn):
         conn.execute("UPDATE runs SET status=? WHERE id=?", (status, run_id))
@@ -411,12 +447,13 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
         if progress is not None:
             progress(n_done, len(starts))
         if stop is not None and stop():
-            totals["chunks_left"] = len(starts) - n_done
+            totals["chunks_left"] += len(starts) - n_done
             break
         spent, _ = run_spent(conn, run_id)
         if spent >= budget_usd:
             log(f"official extract stopped at budget ${budget_usd:.2f}")
-            totals["chunks_left"], status = len(starts) - n_done, "budget_exhausted"
+            totals["chunks_left"] += len(starts) - n_done
+            status = "budget_exhausted"
             break
         chunk = rows[start:start + chunk_size]
         pair_map = {r["unit_id"]: (int(r["ordinal"]), r["ja_text"], r["zh_text"]) for r in chunk}
@@ -433,10 +470,18 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
                 for r in chunk
             ],
         }
-        parsed, _rid, mode = call_structured(
-            client, recorder, stage="official_extract", model=use_model, prompt=prompt, payload=payload,
-            mode=mode, cfg=cfg, unit_ids=[r["unit_id"] for r in chunk], est_cost=0.0,
-        )
+        failed: list[tuple[dict[str, Any], LLMError]] = []
+        # refused by the content filter: asked in halves, and what is still refused is left out for good; a request that
+        # failed otherwise is asked the next time, and two such in a row end this one
+        parsed = call_in_parts(ask, payload, "pairs", refused, failures=failed)
+        in_a_row = in_a_row + 1 if failed else 0
+        if failed:
+            totals["chunks_left"] += 1
+            log(f"official extract: a request failed and is asked the next time: {str(failed[-1][1])[:200]}")
+            if in_a_row >= 2:
+                raise failed[-1][1]
+        if parsed is None:
+            continue
         assert isinstance(parsed, OfficialExtractOutput)
         with Transaction(conn):
             got = apply_official_extract(conn, book.id, parsed, pair_map, edition_title=ed["title"] or "")
@@ -446,6 +491,7 @@ def extract_official_naming(conn: sqlite3.Connection, cfg: Config, book: Book, c
 
     with Transaction(conn):
         totals["voice_examples"] = refresh_official_voice_examples(conn, book.id)
+        totals["refused"] = len(refused)
         conn.execute("UPDATE runs SET status=?, finished_at=? WHERE id=?",
                      (status if totals["chunks_left"] else "completed", utcnow(), run_id))
     if progress is not None and not totals["chunks_left"]:
@@ -464,8 +510,10 @@ def official_status(conn: sqlite3.Connection, book_id: str) -> dict[str, Any]:
     n_voice = conn.execute(
         "SELECT COUNT(*) FROM official_voice_examples WHERE book_id=?", (book_id,),
     ).fetchone()[0]
+    fits = conn.execute("SELECT AVG(score>=?) FROM official_alignments WHERE book_id=?", (FITS_WELL, book_id)).fetchone()[0]
     return {
         "aligned": ed is not None,
+        "doubtful": fits is not None and fits < SAME_VOLUME_SHARE,  # maybe not the same volume: said on the page
         "official_title": ed["title"] if ed else None,
         "aligned_units": int(ed["aligned_count"]) if ed else 0,
         "official_glossary": int(n_glossary),

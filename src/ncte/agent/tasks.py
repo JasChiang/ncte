@@ -15,12 +15,15 @@ Layout under ``<workspace>/agent/``::
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,11 +55,11 @@ def _claim_info(claim: Path) -> tuple[float, str]:
         return 0.0, ""
 
 
-def _write_claim(claim: Path, now: float, owner: str | None) -> str:
+def _claim_text(now: float, owner: str | None) -> str:
     return f"{now}\n{owner}" if owner else str(now)
 
 
-_PH_OPEN_RE = re.compile(r"⟦(\d+)(/?)⟧")
+_PH_TOKEN_RE = re.compile(r"⟦(/?)(\d+)(/?)⟧")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -77,14 +80,22 @@ def _extract_scene_id(user_text: str) -> str | None:
 
 
 def _inline_map_from_source(source: str) -> dict[int, Any]:
-    """Reconstruct minimal ``InlineSpec`` entries from placeholder tokens inside ``source`` for draft QA."""
+    """Reconstruct minimal ``InlineSpec`` entries from placeholder tokens inside ``source`` for draft QA: which one
+    each is inside of too (⟦1⟧⟦2⟧重要⟦/2⟧な話⟦/1⟧), as the engine checks it."""
     from ..epub.units import InlineSpec
 
     out: dict[int, Any] = {}
-    for m in _PH_OPEN_RE.finditer(source):
-        n = int(m.group(1))
+    inside: list[int] = []
+    for m in _PH_TOKEN_RE.finditer(source):
+        n, void = int(m.group(2)), bool(m.group(3))
+        if m.group(1):
+            if n in inside:
+                del inside[inside.index(n):]
+            continue
         if n not in out:
-            out[n] = InlineSpec(n=n, kind="element", tag="span", attrib={}, void=bool(m.group(2)), parent=0)
+            out[n] = InlineSpec(n=n, kind="element", tag="span", attrib={}, void=void, parent=inside[-1] if inside else 0)
+        if not void:
+            inside.append(n)
     return out
 
 
@@ -270,30 +281,35 @@ class TaskQueue:
 
     def claim_next(self, *, now: float | None = None, phase: str | None = None,
                    scene_id: str | None = None, owner: str | None = None) -> Task | None:
-        now = time.time() if now is None else now
-        for tid in self.open_tasks():
-            if phase is not None or scene_id is not None:
-                cand = self.load(tid)
-                if phase is not None:
-                    from .agy_driver import phase_of
+        with self._claiming():
+            now = time.time() if now is None else now
+            for tid in self.open_tasks():
+                if phase is not None or scene_id is not None:
+                    cand = self.load(tid)
+                    if phase is not None:
+                        from .agy_driver import phase_of
 
-                    if phase_of(cand.stage) != phase:
+                        if phase_of(cand.stage) != phase:
+                            continue
+                    if scene_id is not None and cand.scene_id != scene_id:
                         continue
-                if scene_id is not None and cand.scene_id != scene_id:
+                if self._is_claimed(tid, now):
                     continue
-            claim = self.root / "claims" / tid
-            payload = _write_claim(claim, now, owner)
-            try:
-                fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, payload.encode("utf-8"))
-                os.close(fd)
-            except FileExistsError:
-                taken, _ = _claim_info(claim)
-                if now - taken < RECLAIM_SECONDS:
+                claim = self.root / "claims" / tid
+                _write(claim, _claim_text(now, owner))  # whole at once: an empty one would read as nobody's
+                if (self.root / "answers" / f"{tid}.json").exists():  # answered since the list was made
+                    claim.unlink(missing_ok=True)
                     continue
-                claim.write_text(payload, encoding="utf-8")  # an abandoned claim
-            return self.load(tid)
+                return self.load(tid)
         return None
+
+    @contextmanager
+    def _claiming(self) -> Iterator[None]:
+        """One session at a time looks for a task and takes it (they are separate processes): looked at and taken in two
+        steps, two of them got the same one."""
+        with open(self.root / "claims.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield  # closing the file lets go
 
     def check_draft(self, tid: str, text: str) -> dict[str, Any]:
         """Validate a draft answer (JSON, schema, unit_id alignment & programmatic QA) without recording it (ADR-119)."""
@@ -361,7 +377,9 @@ class TaskQueue:
                     qa_findings.append({"unit_id": f.unit_id, "type": f.type, "severity": f.severity,
                                         "evidence": f.evidence})
 
-        blocking = any(f["severity"] in ("error", "high") for f in qa_findings)
+        # only what the engine refuses too: the rest (a word that may be offensive, a quote mark, a name) is a string's
+        # look, which the engine has judged with context afterwards — refused here, a right answer had to be changed
+        blocking = any(f["severity"] == "error" for f in qa_findings)
         return {
             "ok": not schema_errors and not alignment_errors and not blocking,
             "schema_errors": schema_errors,
@@ -386,7 +404,7 @@ class TaskQueue:
                 problems = [*res["schema_errors"], *res["alignment_errors"]]
                 problems.extend(
                     f"[{f['severity']}/{f['type']}] {f['unit_id']}: {f['evidence']}"
-                    for f in res["qa_findings"] if f["severity"] in ("error", "high")
+                    for f in res["qa_findings"] if f["severity"] == "error"
                 )
                 return problems or ["draft failed QA check"]
             _write(self.root / "answers" / f"{tid}.json", json.dumps({"text": body, "at": time.time()}, ensure_ascii=False))

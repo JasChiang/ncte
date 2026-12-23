@@ -48,9 +48,11 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
     from ..library import resolve_book
     from ..translation.context_pipeline import ContextOrchestrator
     from ..translation.orchestrator import RunOptions, create_run, load_run
+    from ..translation.run_lock import RunLocked
     from ..workspace import Workspace
 
     queue = TaskQueue(workspace)
+    before = queue.state()
     queue.drop_open()
     cfg = engine_config(workspace, max_concurrency=max_concurrency, cross_proofread=cross_proofread)
     ws = Workspace(cfg)
@@ -73,7 +75,7 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
             opts = RunOptions(mode="context", model=cfg.openrouter.model,
                               budget_usd=cfg.openrouter.per_book_budget_usd, limit=limit, read_only=read_only)
             run_id = create_run(conn, cfg, book, opts)
-        queue.set_state(run_id=run_id, book_id=book.id, title=book.title, status="running", pid=os.getpid(),
+        queue.set_state(run_id=run_id, book_id=book.id, title=book.title, status="running", pid=os.getpid(), source="cli",
                         workspace=str(Path(workspace).expanduser().resolve()), limit=limit, error=None)
         client = with_routes(cfg, AgentClient(queue, model_id=cfg.openrouter.model,
                                               stop=(stop.is_set if stop else None)), say)
@@ -82,8 +84,13 @@ def serve(workspace: str | Path, epub: str | Path | None = None, *, book_ref: st
         queue.set_state(status=summary.status, pid=None)
         return dict(summary.__dict__)
     except BaseException as exc:
-        queue.set_state(status="error", error=f"{type(exc).__name__}: {exc}", trace=traceback.format_exc()[-4000:],
-                        pid=None)
+        # a second start fails because the first is at work: what was said of that one is put back (else it could no
+        # longer be stopped, and its sessions would think nobody asks any more)
+        if isinstance(exc, RunLocked) and before.get("pid") != os.getpid() and _alive(before.get("pid")):
+            queue.set_state(**before)
+        else:
+            queue.set_state(status="error", error=f"{type(exc).__name__}: {exc}",
+                            trace=traceback.format_exc()[-4000:], pid=None)
         raise
     finally:
         ws.close()
@@ -111,8 +118,18 @@ def start_detached(workspace: str | Path, epub: str | Path | None = None, *, boo
     out = open(root / "engine.log", "a", encoding="utf-8")  # noqa: SIM115 — the child keeps it
     proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             start_new_session=True, cwd=str(root))
-    TaskQueue(workspace).set_state(status="starting", pid=proc.pid, error=None)
+    queue = TaskQueue(workspace)
+    if not _alive(queue.state().get("pid")):  # else one is at work: this start will say so in the log and end
+        queue.set_state(status="starting", pid=proc.pid, source="cli", error=None)
     return proc.pid
+
+
+def _alive(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def status(workspace: str | Path) -> dict[str, Any]:
@@ -122,11 +139,8 @@ def status(workspace: str | Path) -> dict[str, Any]:
     out: dict[str, Any] = {**{k: v for k, v in st.items() if k != "trace"}, **queue.counts()}
     pid = st.get("pid")
     if pid:
-        try:
-            os.kill(int(pid), 0)
-            out["engine_alive"] = True
-        except OSError:
-            out["engine_alive"] = False
+        out["engine_alive"] = _alive(pid)
+        if not out["engine_alive"]:
             if st.get("status") in ("starting", "running"):  # it died without saying so (e.g. at start-up)
                 out["status"] = "error"
                 out["error"] = st.get("error") or "the engine process exited; see log_tail"
@@ -174,8 +188,9 @@ def export(workspace: str | Path, output: str | Path, *, book_ref: str | None = 
 def stop(workspace: str | Path) -> bool:
     import signal
 
-    pid = TaskQueue(workspace).state().get("pid")
-    if not pid:
+    st = TaskQueue(workspace).state()
+    pid = st.get("pid")
+    if not pid or st.get("source") == "gui":  # the page's own process: paused on the page, never by a signal
         return False
     try:
         os.kill(int(pid), signal.SIGINT)  # the engine stops at a checkpoint; the run can be resumed

@@ -244,7 +244,8 @@ def test_submit_check_qa_owner_claims_and_parallel_workers(tmp_path: Path, monke
         {"translations": [{"unit_id": "u1", "translated_text": "米奈们笑了。"}]}))
     assert bad_ph["accepted"] is False
     joined = " ".join(bad_ph["problems"])
-    assert "placeholder_error" in joined and "glossary_mismatch" in joined and "non_taiwan_glyph" in joined
+    assert "placeholder_error" in joined and "non_taiwan_glyph" in joined
+    assert "glossary_mismatch" not in joined  # the engine keeps those and has them judged with context (ADR-122)
     assert not (q.root / "answers" / f"{tid}.json").exists()
 
     good = mcp_server.ncte_submit(str(q.root.parent), tid, json.dumps(

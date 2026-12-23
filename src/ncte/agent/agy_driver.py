@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +31,7 @@ SESSION_TIMEOUT_SECONDS = 900  # 15 minutes per phase-scoped Translation Agent s
 MAX_EMPTY_SESSIONS = 2
 DEFAULT_RETRY_WAITS: tuple[float, ...] = (30.0, 60.0, 120.0)
 QUOTA_FALLBACK_WAIT = 600.0
+NEARLY_USED = 0.9  # share of a plan window after which a quota message is about that window
 # a session without a task for this long no longer counts as the one that will take the next (it may hang); the usual
 # gap between an answer and the next claim, and a session's start, are well under it
 IDLE_SECONDS = 45.0
@@ -189,21 +191,27 @@ def run_agy_session(workspace: Path, *, model: str, phase: str, scene_id: str | 
         raise NCTEError("找不到 agy 指令；請先安裝並登入 Antigravity CLI。")
     prompt = session_prompt(workspace, phase, scene_id=scene_id, max_tasks=max_tasks, worker=worker)
     args = session_args(exe, workspace, model=model, prompt=prompt, timeout=timeout)
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(cwd.resolve()))
-    started = time.monotonic()
-    while proc.poll() is None:
-        if stop is not None and stop.is_set():
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+    # into files: a pipe nobody reads until the end holds some 64 KB, and a session that says more would wait forever
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(args, stdout=out_file, stderr=err_file, stdin=subprocess.DEVNULL, cwd=str(cwd.resolve()))
+        started = time.monotonic()
+        while proc.poll() is None:
+            if stop is not None and stop.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                return {"status": "INTERRUPTED", "error": "stopped by user"}
+            if time.monotonic() - started > timeout + 30:
                 proc.kill()
-            return {"status": "INTERRUPTED", "error": "stopped by user"}
-        if time.monotonic() - started > timeout + 30:
-            proc.kill()
-            return {"status": "ERROR", "error": f"agy session timed out after {timeout}s"}
-        time.sleep(0.3)
-    out, err = proc.communicate()
+                proc.wait()
+                return {"status": "ERROR", "error": f"agy session timed out after {timeout}s"}
+            time.sleep(0.3)
+        for f in (out_file, err_file):
+            f.seek(0)
+        out, err = (f.read().decode("utf-8", errors="replace") for f in (out_file, err_file))
     try:
         data = json.loads(out) if out.strip() else {}
     except ValueError:
@@ -222,12 +230,18 @@ def _no_answer(res: dict[str, Any]) -> str:
 
 
 def _classify_error(res: dict[str, Any]) -> str:
+    """``fatal`` (the run stops), ``quota`` (waits for the plan) or ``transient`` (tried again a few times). Codes are
+    whole numbers (「resets in 1401s」 is no 401), and 「please try again」 alone says nothing about a quota."""
     msg = str(res.get("error") or "").lower()
-    if any(tok in msg for tok in NOT_LOGGED_IN) or any(tok in msg for tok in BAD_COMMAND):
+
+    def says(tokens: tuple[str, ...]) -> bool:
+        return any(re.search(rf"(?<!\d){t}(?!\d)", msg) if t.isdigit() else t in msg for t in tokens)
+
+    if says(BAD_COMMAND):
         return "fatal"
-    if any(tok in msg for tok in USAGE_LIMIT):
+    if says(tuple(t for t in USAGE_LIMIT if t != "try again")):
         return "quota"
-    return "transient"
+    return "fatal" if says(NOT_LOGGED_IN) else "transient"
 
 
 def _read_quota(binary: str | None, model: str) -> dict[str, Any] | None:
@@ -250,17 +264,10 @@ def _quota_wait_seconds(binary: str | None, model: str, *, fallback: float = QUO
         return fallback
     windows = info.get("windows") or {}
     now = time.time()
-    candidates: list[float] = []
-    if isinstance(windows.get("5h"), dict) and windows["5h"].get("resets_at"):
-        candidates.append(float(windows["5h"]["resets_at"]))
-    else:
-        for w in windows.values():
-            if isinstance(w, dict) and w.get("resets_at") and float(w.get("used") or 0) >= 0.99:
-                candidates.append(float(w["resets_at"]))
-        if not candidates:
-            for w in windows.values():
-                if isinstance(w, dict) and w.get("resets_at"):
-                    candidates.append(float(w["resets_at"]))
+    # only a window that is (nearly) used up is worth waiting for: with 8% of the five hours used, the message was about
+    # something else that passes sooner
+    candidates = [float(w["resets_at"]) for w in windows.values()
+                  if isinstance(w, dict) and w.get("resets_at") and float(w.get("used") or 0) >= NEARLY_USED]
     future = sorted(ts - now for ts in candidates if 0 < ts - now <= 21600)
     if future:
         return max(30.0, future[0] + 30.0)
@@ -436,13 +443,15 @@ def drive_queue(workspace: str | Path, *, model: str, engine_done: threading.Eve
                     fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
                     stop.set()
                     break
-                if not running:
-                    empty_runs += 1
-                    if empty_runs >= MAX_EMPTY_SESSIONS:
-                        err = _no_answer(res)
-                        fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
-                        stop.set()
-                        break
+                # nobody answered anything while it ran. Sessions that end at different times never leave a moment
+                # without one, so each counts; while another is at work on a task, a few more are allowed
+                empty_runs += 1
+                at_work = bool(running.keys() & q.claim_owners())
+                if empty_runs >= MAX_EMPTY_SESSIONS * workers * (2 if at_work else 1):
+                    err = _no_answer(res)
+                    fatal_err = NCTEError(f"Antigravity Translation Agent 停止：{err}")
+                    stop.set()
+                    break
             if fatal_err is not None or stop.is_set() or engine_done.is_set():
                 break
             now_mono = time.monotonic()

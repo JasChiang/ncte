@@ -9,6 +9,7 @@ whether to continue, showing what was spent and what is still left.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -190,6 +191,7 @@ class Runner:
 
         ws = Workspace(self.cfg)  # connections of its own: the server thread keeps reading
         driver_thread: threading.Thread | None = None
+        queue: Any = None
         engine_done = threading.Event()
         driver_err: list[BaseException] = []
         try:
@@ -207,6 +209,9 @@ class Runner:
                 self._stop = stop_ev
                 queue = TaskQueue(ws.root)
                 queue.drop_open()
+                # the sessions ask whether anyone still puts tasks: without this each stopped at the first gap
+                queue.set_state(run_id=run_id, book_id=row["book_id"], status="running", pid=os.getpid(), source="gui",
+                                error=None)
                 client: Any = with_routes(cfg, AgentClient(queue, model_id=cfg.openrouter.model, stop=stop_ev.is_set),
                                           self.log.append)
                 session_fn = self.agy_session_fn or agy_driver.run_agy_session
@@ -236,6 +241,8 @@ class Runner:
             self.error = redact(f"{type(exc).__name__}: {exc}", get_api_key())
         finally:
             engine_done.set()
+            if queue is not None:
+                queue.set_state(status="error" if self.error else "stopped", pid=None)
             if driver_thread is not None:
                 driver_thread.join(timeout=10)
             if driver_err and not self.error:

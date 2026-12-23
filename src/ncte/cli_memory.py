@@ -1329,6 +1329,8 @@ def official_import(
         return
     typer.echo(f"aligned {res['aligned']}/{res['ja_units']} Japanese units with 「{res['official_title']}」 "
                f"({res['zh_units']} Chinese units); voice examples: {res['voice_examples']}")
+    if res["doubtful"]:
+        typer.echo("  few paragraphs fit well: check that this is the same volume, before taking names from it")
     if "extract" in res:
         ex = res["extract"]
         typer.echo(f"  extracted: names {ex['names_applied']} (rejected {ex['names_rejected']}), "
@@ -1359,6 +1361,8 @@ def official_extract(
                f"address {res['address_applied']} (rejected {res['address_rejected']}), voice examples {res['voice_examples']}")
     if res["chunks_left"]:
         typer.echo(f"{res['chunks_left']} chunks not asked yet: run it again to go on with them")
+    if res["refused"]:
+        typer.echo(f"{res['refused']} paragraphs left out: the model's content filter refused them")
 
 
 @official_app.command("status")

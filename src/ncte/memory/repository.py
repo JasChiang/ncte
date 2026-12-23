@@ -459,9 +459,12 @@ def set_official_glossary(conn: sqlite3.Connection, book_id: str, source: str, t
 
     row = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",
                        (book_id, source)).fetchone()
+    # a person's choice of a name no glossary entry had is on the character's card and its proposal only
+    if (row is not None and row["origin"] == "user") or conn.execute(
+            f"SELECT 1 FROM naming_proposals WHERE {SERIES_SCOPE} AND kind='name' AND ref=? AND status='decided'",
+            (book_id, source)).fetchone():
+        return False
     if row is not None:
-        if row["origin"] == "user":
-            return False
         conn.execute("UPDATE glossary SET target_term=?, category=?, verified=1, origin='official', "
                      "version=version+1, first_unit_id=COALESCE(first_unit_id, ?), note=?, updated_at=? WHERE id=?",
                      (target, category or row["category"], first_unit_id, note or row["note"], utcnow(), row["id"]))

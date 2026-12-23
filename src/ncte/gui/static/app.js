@@ -265,9 +265,9 @@ function offExtractText(x) {
   if (!x) return "";
   if (x.running) return ` 抽取官方譯名中：${x.done} / ${x.total || "…"}（可以離開這一頁，會繼續做）`;
   if (x.error) return " 抽取失敗：" + esc(x.error);
-  const n = x.result ? `寫入譯名 ${x.result.names_applied} 筆、稱呼 ${x.result.address_applied} 筆` : "";
+  const n = x.result ? `寫入譯名 ${x.result.names_applied} 筆、稱呼 ${x.result.address_applied} 筆${x.result.refused ? `；有 ${x.result.refused} 段被模型的內容過濾擋下，沒有抽取` : ""}` : "";
   const left = x.result ? x.result.chunks_left : 0;
-  return left ? ` 還有 ${left} 批沒問到（${x.stopped ? "已停止" : "達到預算上限"}），${n}；再按一次會從停下的地方接著做` : ` 完成：${n}`;
+  return left ? ` 還有 ${left} 批沒問到（${x.stopped ? "已停止" : "請求失敗或達到預算上限"}），${n}；再按一次會從停下的地方接著做` : ` 完成：${n}`;
 }
 let offPoll = null;
 async function officialCard(id, wasRunning = false) {
@@ -279,6 +279,7 @@ async function officialCard(id, wasRunning = false) {
     <p class="small">${st.aligned
       ? `官方版：<b>${esc(st.official_title || "")}</b>・對齊 <b>${st.aligned_units}</b> 段・官方譯名 <b>${st.official_glossary}</b> 筆・官方稱呼 <b>${st.official_address}</b> 筆・口吻範例 <b>${st.voice_examples}</b> 句`
       : "尚未對齊官方中文版。先用「只讀建立系列記憶」讀完這集日文原書，再上傳同集官方繁中 EPUB 進行對齊。"}</p>
+    ${st.doubtful ? `<p class="small issue">對得好的段落不到一半，這本中文版可能不是同一集。請先確認，再抽取譯名；拿錯集會把錯的名字和口吻帶進翻譯。</p>` : ""}
     <p class="small"><label class="btn">上傳並對齊官方繁中 EPUB<input type="file" id="offFile" accept=".epub" hidden></label>
       ${st.aligned ? ` <button class="btn" id="offExtract">從對齊段落抽取官方譯名與稱呼</button>` : ""}
       <span id="offMsg" class="muted">${offExtractText(st.extract)}</span>
