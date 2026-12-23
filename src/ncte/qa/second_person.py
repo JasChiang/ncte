@@ -73,7 +73,10 @@ def _plural(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str
 
 def _by_addressee(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, text: str) -> str | None:
     """The reading said who the unit's lines are said to (one person, the same for every line): their gender, written
-    in the source (not inferred), against a lone 你／妳 in the translation. 你們／妳們 (a group) are left alone."""
+    in the source (not inferred), against a lone 你／妳 in the translation. 你們／妳們 (a group) are left alone.
+
+    Who a line is said to is mostly read from the scene, not written out: such a line is flagged too, and the evidence
+    says so (ADR-123). The model's check decides from the lines around it (``confirm_flags``)."""
     import json
 
     to: set[str] = set()
@@ -82,7 +85,7 @@ def _by_addressee(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, tex
         ids = set(json.loads(u[0] or "[]"))
         to |= ids
         stated = stated and (not ids or u[1] == "explicit")
-    if len(to) != 1 or not stated:  # who it is said to only read from the scene: no rule on it
+    if len(to) != 1:
         return None
     from ..memory.repository import gender_view
 
@@ -91,9 +94,11 @@ def _by_addressee(conn: sqlite3.Connection, book_id: str, unit: sqlite3.Row, tex
         return None
     singular = text.replace("你們", "").replace("妳們", "")
     name = conn.execute("SELECT coalesce(display_name_zh, canonical_name) FROM characters WHERE id=?", (next(iter(to)),)).fetchone()
-    who = name[0] if name else "?"
+    said_to = f"the line is said to {name[0] if name else '?'} ({g[0]})"
+    if not stated:
+        said_to += ", as inferred from the scene"
     if g[0] == "female" and "你" in singular and "妳" not in singular:
-        return f"the line is said to {who} (female): 你 should be 妳"
+        return f"{said_to}: 你 should be 妳"
     if g[0] == "male" and "妳" in singular and "你" not in singular:
-        return f"the line is said to {who} (male): 妳 should be 你"
+        return f"{said_to}: 妳 should be 你"
     return None

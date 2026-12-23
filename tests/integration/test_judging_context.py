@@ -189,5 +189,15 @@ def test_the_rule_check_prompt_says_what_each_rule_is_given():
 
     text = load_prompt("confirm").render({"items": []})
     assert "補錯人或提前透露了劇情才是問題；可參考附上的 `glossary`（這段與前後文出現的人名與譯名）。" in text
-    assert ("可能是對男性、或對多人說）；可參考附上的 `to`（讀的時候判斷的說話對象與性別，標（推測）或 `(inferred)` 的"
-            "不確定）。") in text
+    assert ("可能是對另一個人、或對多人說）；可參考附上的 `to`（讀的時候判斷的說話對象與性別，標（推測）或 `(inferred)` 的"
+            "不確定，可能判斷錯）。") in text
+
+
+def test_a_guessed_listener_excuses_你_only_when_the_lines_around_do_not_tell_either():
+    """ADR-123: the same condition where a flag is confirmed, where the line is written and where the fix is checked;
+    without it every flag on an inferred listener is dismissed, or its fix undone."""
+    from ncte.llm.prompt_loader import load_prompt
+
+    for step, words in (("confirm", "只是推測、從前後文也看不出來時"), ("translate", "從這一段的前後文也看不出來時"),
+                        ("fix_check", "從 `source` 與 `around` 也看不出來時")):
+        assert words in load_prompt(step).render({"items": []}), step
