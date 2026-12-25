@@ -241,9 +241,10 @@ def test_retranslating_distant_units_never_batches_them_together(conn, cfg, fixt
     pick = [ids[1], ids[4], ids[5]]  # 1 is far from 4; 4 and 5 are adjacent
     fake2 = FakeLLM()
     run_book(conn, cfg, fixtures["basic"], fake2, unit_ids=pick, force=True)
-    groups = [[u["unit_id"] for u in p["units"]] for p in fake2.payloads]
-    assert groups == [[ids[1]], [ids[4], ids[5]]]
-    assert ids[3] in [c["unit_id"] for c in fake2.payloads[1]["context_before"]]  # the connecting text is context
+    # sent side by side: which arrives first is not the point
+    sent = {tuple(u["unit_id"] for u in p["units"]): p for p in fake2.payloads}
+    assert len(fake2.payloads) == 2 and set(sent) == {(ids[1],), (ids[4], ids[5])}
+    assert ids[3] in [c["unit_id"] for c in sent[ids[4], ids[5]]["context_before"]]  # the connecting text is context
 
 
 def test_each_step_can_reason_differently(conn, cfg, fixtures):
