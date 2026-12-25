@@ -253,3 +253,12 @@ def test_terms_of_one_entity_or_one_inside_the_other_are_not_asked_about(conn, c
     for ja, zh in (("スライム", "史萊姆"), ("スライムキング", "史萊姆王"), ("魔導車", "魔導車")):
         repo.ensure_glossary(conn, book.id, ja, zh, category="term", origin="memory_update", first_unit_id=None)
     assert shared_words.request(conn, book.id) is None
+
+
+def test_letters_and_punctuation_in_two_renderings_are_not_a_shared_chinese_word(conn, cfg, fixtures):
+    book, _, scene = _book(conn, cfg, fixtures)
+    _in_scene(conn, scene, ["　クリスタル水とミスドの袋。", "　港町と城下町を通った。"])
+    for ja, zh in (("クリスタル水", "Crystal Geyser"), ("ミスド", "Mister Donut"), ("港町", "海港小鎮／港都"),
+                   ("城下", "城鎮／市街")):
+        repo.ensure_glossary(conn, book.id, ja, zh, category="term", origin="memory_update", first_unit_id=None)
+    assert shared_words.request(conn, book.id) is None

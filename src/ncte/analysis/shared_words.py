@@ -23,10 +23,16 @@ PER_SIDE = 4  # terms shown for each source word of a group, the most used
 MAX_GROUPS = 20
 MIN_WORD = 2
 _KATAKANA = re.compile(r"[ァ-ヺー]{2,}")
+_CHINESE = re.compile(r"[々〇\u3400-\u9fff\uf900-\ufaff]+")
 
 
 def _pieces(text: str) -> set[str]:
     return {text[i:i + MIN_WORD] for i in range(len(text) - MIN_WORD + 1)}
+
+
+def _chinese_pieces(zh: str) -> set[str]:
+    """The Chinese words two renderings may share: letters (Crystal, Mister) and punctuation (「小鎮／港都」) are none."""
+    return {p for p in _pieces(zh) if _CHINESE.fullmatch(p)}
 
 
 def _alone(word: str, text: str) -> bool:
@@ -76,7 +82,7 @@ def collect(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
                           "_entity": g["entity_id"] or g["source_term"]})
     by_word: dict[str, list[dict[str, Any]]] = {}
     for t in terms:
-        for w in {*_pieces(t["zh"]), t["zh"]}:
+        for w in {*_chinese_pieces(t["zh"]), t["zh"]}:
             by_word.setdefault(w, []).append(t)
     groups: list[tuple[str, list[dict[str, Any]]]] = []
     for word, ts in by_word.items():
