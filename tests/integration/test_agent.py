@@ -244,7 +244,8 @@ def test_submit_check_qa_owner_claims_and_parallel_workers(tmp_path: Path, monke
         {"translations": [{"unit_id": "u1", "translated_text": "米奈们笑了。"}]}))
     assert bad_ph["accepted"] is False
     joined = " ".join(bad_ph["problems"])
-    assert "placeholder_error" in joined and "glossary_mismatch" in joined and "non_taiwan_glyph" in joined
+    assert "placeholder_error" in joined and "non_taiwan_glyph" in joined
+    assert "glossary_mismatch" not in joined  # the engine keeps those and has them judged with context (ADR-122)
     assert not (q.root / "answers" / f"{tid}.json").exists()
 
     good = mcp_server.ncte_submit(str(q.root.parent), tid, json.dumps(
@@ -310,3 +311,154 @@ def test_submit_check_qa_owner_claims_and_parallel_workers(tmp_path: Path, monke
     assert "ncte_check_draft" not in prompt
     assert 'worker="w1"' in prompt
 
+
+
+def _put(q: TaskQueue, stage: str, scene: str = "s1") -> str:
+    return q.put(stage=stage, model="agent/model",
+                 messages=[{"role": "system", "content": "r"},
+                           {"role": "user", "content": json.dumps({"scene_id": scene})}], schema=None, id_codes={})
+
+
+def test_serial_steps_keep_one_session_with_two_workers(tmp_path: Path):
+    """Reading asks one question at a time: the session already working takes the next one; a second session is not
+    started for it (27 tasks once took 24 sessions, ADR-120)."""
+    from ncte.agent import agy_driver
+
+    q = TaskQueue(tmp_path)
+    engine_done, stop = threading.Event(), threading.Event()
+    total = 5
+
+    def engine() -> None:  # the next question only after the answer to the one before
+        for _ in range(total):
+            tid = _put(q, "scene_analyze")
+            q.wait(tid, poll=0.05)
+        engine_done.set()
+
+    def session(workspace: Path, *, model: str, phase: str, scene_id, max_tasks: int, stop, cwd=None,
+                worker: str = "") -> dict:
+        mine = TaskQueue(workspace)
+        end = time.monotonic() + 20.0
+        while time.monotonic() < end and not engine_done.is_set():
+            t = mine.claim_next(phase=phase, owner=worker)
+            if t is None:
+                time.sleep(0.05)
+                continue
+            time.sleep(0.1)
+            (mine.root / "answers" / f"{t.id}.json").write_text(json.dumps({"text": "{}"}), encoding="utf-8")
+            time.sleep(0.4)  # the agent's own turn between an answer and the next claim
+        return {"status": "SUCCESS"}
+
+    threading.Thread(target=engine, daemon=True).start()
+    sessions = agy_driver.drive_queue(tmp_path, model="m", engine_done=engine_done, stop=stop, session_fn=session,
+                                      workers=2)
+    assert len(sessions) == 1
+
+
+def test_tasks_nobody_waits_for_are_dropped_when_a_run_starts(tmp_path: Path):
+    """A stopped engine leaves its question open: the next run (maybe another book's) never answers it."""
+    q = TaskQueue(tmp_path)
+    old, answered = _put(q, "translate"), _put(q, "translate")
+    (q.root / "answers" / f"{answered}.json").write_text(json.dumps({"text": "{}"}), encoding="utf-8")
+    assert q.claim_next(owner="w1").id == old
+    assert q.drop_open() == 1
+    assert q.open_tasks() == []
+    assert _put(q, "translate") not in (old, answered)  # an id is never used twice
+
+
+def test_a_task_another_running_process_waits_for_is_kept(tmp_path: Path):
+    """The page and a command may share a workspace: one's start does not take the other's open question."""
+    import subprocess
+    import sys
+
+    q = TaskQueue(tmp_path)
+    kept, dead = _put(q, "translate"), _put(q, "translate")
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    try:
+        for tid, pid in ((kept, other.pid), (dead, gone.pid)):
+            path = q.root / "tasks" / f"{tid}.json"
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "pid": pid}), encoding="utf-8")
+        assert q.drop_open() == 1
+        assert q.open_tasks() == [kept]
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_agy_session_runs_apart_with_only_its_own_tools(tmp_path: Path, monkeypatch):
+    """The book's text is in front of the agent: it runs in an empty folder, not in NCTE's (which holds ``.env``), and
+    may only take and answer tasks and read the two folders they are in (ADR-120)."""
+    from ncte.agent import agy_driver
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("OPENROUTER_API_KEY=x", encoding="utf-8")
+    monkeypatch.chdir(project)
+    seen = tmp_path / "seen.json"
+    exe = tmp_path / "agy"
+    exe.write_text("#!/usr/bin/env python3\nimport json, os, pathlib, sys\n"
+                   f"pathlib.Path({str(seen)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'cwd': os.getcwd(), "
+                   "'files': [str(p) for p in pathlib.Path('.').rglob('*') if p.is_file()]}))\n"
+                   "print('refused: read_file(/x)', file=sys.stderr)\nprint(json.dumps({'status': 'SUCCESS'}))\n",
+                   encoding="utf-8")
+    exe.chmod(0o755)
+    ws = tmp_path / "ws"
+    res = agy_driver.run_agy_session(ws, model="m", phase="translate", binary=str(exe))
+    assert res["status"] == "SUCCESS"
+    assert "refused: read_file(/x)" in agy_driver._no_answer(res)  # a refusal is not lost when the session "succeeds"
+    got = json.loads(seen.read_text(encoding="utf-8"))
+    argv = got["argv"]
+    assert "--dangerously-skip-permissions" not in argv
+    assert not Path(got["cwd"]).is_relative_to(project.resolve()) and not Path(got["cwd"]).exists()
+    assert [Path(f).name for f in got["files"]] == ["SKILL.md"]
+    root = (ws / "agent").resolve()
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"] == [str(root / "rules"), str(root / "work")]
+    st = json.loads(argv[argv.index("--settings") + 1])
+    allow, deny = st["permissions"]["allow"], st["permissions"]["deny"]
+    assert st["allowNonWorkspaceAccess"] is False
+    assert set(allow) == {"mcp(ncte/ncte_next_task)", "mcp(ncte/ncte_submit)", "mcp(ncte/ncte_check_draft)",
+                          "mcp(ncte/ncte_status)", f"read_file({root / 'rules'})", f"read_file({root / 'work'})"}
+    assert {"command(*)", "write_file(*)", "read_url(*)", "mcp(ncte/ncte_export)",
+            f"read_file({project.resolve() / '.env'})"} <= set(deny)
+
+
+def test_every_tool_of_the_mcp_server_is_decided_for_a_session():
+    """A tool added to the server later is either allowed or closed to a session, on purpose."""
+    pytest.importorskip("mcp")
+    import re
+
+    from ncte.agent import agy_driver, mcp_server
+
+    tools = set(re.findall(r"@server\.tool\(\)\ndef (\w+)", Path(mcp_server.__file__).read_text(encoding="utf-8")))
+    assert tools - {"ncte_official_status"} == set(agy_driver.SESSION_TOOLS) | set(agy_driver.CLOSED_TOOLS)
+
+
+def test_agent_run_sends_a_step_of_another_source_there(tmp_path: Path, fixtures, monkeypatch):
+    """agy (or any agent) does the bulk; the proofreading pass set to Codex goes to Codex, not into the agent's queue
+    (ADR-120)."""
+    from ncte import cli
+
+    codex = FakeLLM(models=["codex/gpt-6.1-sol"])
+    codex.name = "codex"
+    asked: list[str] = []
+    plain = codex.complete
+
+    def complete(req: LLMRequest):
+        asked.append(req.stage)
+        return plain(req)
+
+    codex.complete = complete  # type: ignore[method-assign]
+    monkeypatch.setattr(cli, "_codex_client", lambda cfg, log=None: codex)
+    q, done, seen = TaskQueue(tmp_path), threading.Event(), []
+    t = threading.Thread(target=answer_with_fake, args=(q, done, seen), daemon=True)
+    t.start()
+    try:
+        out = runner.serve(tmp_path, fixtures["basic"], cross_proofread="codex/gpt-6.1-sol")
+    finally:
+        done.set()
+        t.join(timeout=5)
+    assert out["status"] == "completed"
+    assert "proofread" in {a.split(":")[0] for a in asked}
+    assert {a.split(":")[0] for a in asked} <= {"proofread"}
+    assert "translate" in {s for s, _ in seen}

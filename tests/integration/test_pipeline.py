@@ -439,3 +439,32 @@ def test_line_said_to_a_woman_with_you_is_flagged(conn, cfg, fixtures):
     assert "妳" in (second_person.check(conn, book.id, unit, "「你在做什麼？」") or "")
     assert second_person.check(conn, book.id, unit, "「妳在做什麼？」") is None
     assert second_person.check(conn, book.id, unit, "「你們在做什麼？」") is None
+
+
+def test_a_listener_read_from_the_scene_is_flagged_too_and_the_evidence_says_so(conn, cfg, fixtures):
+    """ADR-123: most lines do not write out who they are said to; the model's check decides on such a flag."""
+    import json as _json
+
+    from ncte.memory.repository import set_gender
+    from ncte.qa import second_person
+
+    from ..scripted import RESPONDERS
+
+    book, _, _ = run_book(conn, cfg, fixtures["basic"], FakeLLM(responders=RESPONDERS), mode="context")
+    unit = conn.execute("SELECT n.* FROM utterances x JOIN units n ON n.id=x.unit_id WHERE x.book_id=? AND "
+                        "n.plain_text LIKE '%本当だろうな%'", (book.id,)).fetchone()  # calls nobody by name
+    who = conn.execute("SELECT id FROM characters WHERE book_id=? LIMIT 1", (book.id,)).fetchone()[0]
+
+    def flag(text: str, status: str, gender: str, certainty: str = "explicit") -> str:
+        conn.execute("UPDATE utterances SET addressee_ids_json=?, addressee_status=? WHERE unit_id=?",
+                     (_json.dumps([who]), status, unit["id"]))
+        conn.execute("DELETE FROM character_gender WHERE character_id=?", (who,))
+        set_gender(conn, book.id, who, gender, ordinal=0, quote="彼女", origin="llm", certainty=certainty)
+        return second_person.check(conn, book.id, unit, text) or ""
+
+    assert flag("「你在做什麼？」", "inferred", "female").endswith("(female), as inferred from the scene: 你 should be 妳")
+    assert flag("「妳在做什麼？」", "inferred", "male").endswith("(male), as inferred from the scene: 妳 should be 你")
+    assert flag("「你在做什麼？」", "explicit", "female").endswith("(female): 你 should be 妳")
+    assert not flag("「你在做什麼？」", "inferred", "female", "inferred")  # a gender only guessed: no rule on it
+    assert not flag("「妳在做什麼？」", "inferred", "female")
+    assert not flag("「你們在做什麼？」", "inferred", "female")

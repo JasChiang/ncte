@@ -492,11 +492,21 @@ class SpeechHabit(_M):
     note: str = ""
 
 
+class CharacterPronoun(_M):
+    """What a character who is no human is called by in Chinese, the same through the book (ADR-125)."""
+    ref: str
+    pronoun: Literal["他", "她", "牠", "它", "祂"]
+    note: str = ""  # why; and from when another one holds, when the character changes
+
+
 class HouseStyleOutput(_M):
     honorifics: Literal["natural", "explicit", "omit"]
     honorifics_reason: str = ""
     habits: list[SpeechHabit] = Field(default_factory=list)
+    pronouns: list[CharacterPronoun] = Field(default_factory=list)
     rules: list[str] = Field(default_factory=list)
+    # a later volume (ADR-120): refs of the series' earlier rules a rule above now says, or that contradict it
+    drop_rules: list[str] = Field(default_factory=list)
 
 
 # ------------------------------------------------------------ bilingual proofreading (ADR-051)
@@ -521,6 +531,35 @@ class ParagraphCheck(_M):
 
 class ProofreadOutput(_M):
     checked: list[ParagraphCheck] = Field(default_factory=list)
+    issues: list[ProofreadIssue]
+
+
+class ChineseClause(_M):
+    zh: str  # a few words of the clause
+    who: str  # whom a reader of the Chinese alone takes it to be about
+    to: str = ""
+    says: str  # what it says, in other words
+
+
+class ChineseReading(_M):
+    unit_id: str
+    clauses: list[ChineseClause]
+    stuck: str = ""  # where a reader stops: a word out of place, no telling who or what is meant
+
+
+class ChineseReadOutput(_M):
+    """What the translation says to someone who sees only the Chinese (ADR-124)."""
+    paragraphs: list[ChineseReading]
+
+
+class ComparedParagraph(_M):
+    unit_id: str
+    differs: str  # where that reading and the source do not meet; empty: nowhere
+
+
+class ProofreadCompareOutput(_M):
+    """A proofreading answer given with that reading beside the source."""
+    checked: list[ComparedParagraph]
     issues: list[ProofreadIssue]
 
 
@@ -624,6 +663,7 @@ SCHEMAS: dict[str, type[BaseModel]] = {
     "scene_windows": SceneWindowsOutput,
     "reader": ReaderOutput,
     "proofread": ProofreadOutput,
+    "chinese_read": ChineseReadOutput,
     "house_style": HouseStyleOutput,
     "relations": RelationsOutput,
     "confirm": ConfirmOutput,
@@ -661,6 +701,8 @@ def output_model(stage: str, payload: Any = None) -> type[BaseModel] | None:
         return TermCandidatesOutput
     if base == "verify" and isinstance(payload, dict) and payload.get("task") == "gender_gaps":
         return GenderGapsOutput
+    if base == "proofread" and isinstance(payload, dict) and payload.get("chinese_read") is True:
+        return ProofreadCompareOutput
     return SCHEMAS.get(base)
 
 

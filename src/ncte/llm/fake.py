@@ -139,7 +139,14 @@ def default_house_style(payload: dict[str, Any], req: Any) -> dict[str, Any]:
 
 def default_proofread(payload: dict[str, Any], req: Any) -> dict[str, Any]:
     """A proofreader who finds nothing wrong."""
+    if payload.get("chinese_read"):
+        return {"checked": [{"unit_id": p["unit_id"], "differs": ""} for p in payload["paragraphs"]], "issues": []}
     return {"issues": []}
+
+
+def default_chinese_read(payload: dict[str, Any], req: Any) -> dict[str, Any]:
+    return {"paragraphs": [{"unit_id": p["unit_id"], "clauses": [{"zh": p["zh"][:6], "who": "fake", "to": "", "says": "fake"}],
+                            "stuck": ""} for p in payload["paragraphs"]]}
 
 
 def default_relations(payload: dict[str, Any], req: Any) -> dict[str, Any]:
@@ -202,6 +209,7 @@ DEFAULTS: dict[str, Responder] = {
     "scene_windows": default_scene_windows,
     "reader": default_reader,
     "proofread": default_proofread,
+    "chinese_read": default_chinese_read,
     "house_style": default_house_style,
     "relations": default_relations,
     "confirm": default_confirm,

@@ -3,7 +3,8 @@
 The model copies Japanese punctuation as often as not: 「――」 (U+2015) or 「──」 (box drawing) beside 「——」, half-width
 「!?」 and 「,」 beside Chinese, 「...」. Within one book that is a mixture; a Taiwan edition writes the dash as 「——」,
 the ellipsis as 「……」, full-width ！？，, letters and digits half-width (OK, not ＯＫ) and a space between Chinese
-as 「　」 (a space beside Latin or digits is left as it is). These are typography, not meaning, so the program writes them the
+as 「　」 (a space beside Latin or digits is left as it is), and the double-prime quote as 〝〞 (Japanese closes it
+with 〟, ADR-127). These are typography, not meaning, so the program writes them the
 same way everywhere; the words are left as they are. Human edits are never touched. The paragraph's indent is the
 source's: the model drops or adds the leading 「　」 as often as not.
 """
@@ -64,11 +65,31 @@ def indent_like(text: str, source: str) -> str:
     return _PLACEHOLDER.sub("", lead.group(0)) + "".join(marks) + text[rest.end():]
 
 
+_OTHER_PAIRS = ("「」", "『』")
+
+
+def quotes_like(text: str, source: str) -> str:
+    """The source's 〝〟 kept as 〝〞 where the translation wrote every one of them as another pair (ADR-127). Only when
+    there is one way to read it: the translation has none left, one pair kind was not in the source at all, and it has
+    exactly as many of it as the source has 〝〟. With the source's own 「」 among them, which is which is left to the
+    checks (``quote_mismatch``)."""
+    n = source.count("〝")
+    if not n or n != source.count("〟") + source.count("〞") or "〝" in text or "〞" in text:
+        return text
+    for own, other in (_OTHER_PAIRS, _OTHER_PAIRS[::-1]):
+        if not any(m in source for m in own) and text.count(own[0]) == text.count(own[1]) == n \
+                and all(text.count(m) == source.count(m) for m in other):
+            return text.replace(own[0], "〝").replace(own[1], "〞")
+    return text
+
+
 def typeset(text: str, source: str | None = None) -> str:
     """The same punctuation everywhere (and, given the source, its indent); placeholders (⟦1⟧) are kept exactly. A run inside a placeholder (a styled
     「⟦1⟧!?⟦/1⟧」) is read with the characters on either side of it, so marks alone between tags count as Chinese
     when the text around them is."""
-    text = halfwidth(text)
+    text = halfwidth(text).replace("〟", "〞")
+    if source is not None:
+        text = quotes_like(text, source)
     parts = _PLACEHOLDER.split(text)
     marks = _PLACEHOLDER.findall(text)
     out = []

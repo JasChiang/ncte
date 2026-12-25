@@ -25,6 +25,7 @@ from .reader import as_exported
 
 CHUNK_UNITS = 60  # paragraphs per request: source and translation side by side (config: proofread_chunk_units)
 BEFORE_UNITS = 6  # paragraphs before the stretch, given to read (not checked)
+CHINESE_FIRST_AROUND = (10, 5)  # and before and after the shorter stretches read in Chinese alone first (ADR-124)
 CAST_RELATIONS = 4  # relations a person of the stretch gets with the others in it
 
 
@@ -82,7 +83,7 @@ def chunks(conn: sqlite3.Connection, book_id: str, unit_ids: set[str] | None = N
             out.append(cur)
             cur = []
         href = r["resource_href"]
-        # the source as written: 《》 may be a reading (漢字《かな》) or the author's own brackets (「…、《亡雄の旅団》」);
+        # the source as written: 《》 may be a reading (漢字《かな》) or the author's own brackets (「…、《夜明けの旅団》」);
         # stripping it would make the translation look like it added words
         item: dict[str, Any] = {"unit_id": r["id"], "ja": r["plain_text"], "zh": as_exported(t),
                                 "_tid": t["id"], "_at": r["ordinal"], "_href": r["resource_href"]}  # program only
@@ -170,7 +171,7 @@ def head(conn: sqlite3.Connection, book_id: str, after: int, n: int = BEFORE_UNI
 def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> list[dict[str, str]]:
     """The people who speak in this stretch (and anyone named in it): name, gender, way of speaking."""
     from ..memory.style import load_style
-    from ..memory.visibility import character_view
+    from ..memory.visibility import character_view, visible_characters
 
     ids = {x for p in part for x in p.get("_who", [])}
     text = "".join(p["ja"] for p in part)
@@ -181,8 +182,10 @@ def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> 
 
     said = readings_of(conn, book_id)
 
-    for c in conn.execute("SELECT c.*, g.gender FROM characters c LEFT JOIN character_gender g ON g.character_id=c.id "
-                          "WHERE c.book_id=?", (book_id,)):
+    # everyone the story has shown by the end of the stretch, an earlier volume's people too: someone who came back is
+    # judged with the gender and way of speaking read there (ADR-121)
+    end = max((p["_at"] for p in part if "_at" in p), default=(1 << 62) - 1)
+    for c in visible_characters(conn, book_id, end):
         forms = [c["canonical_name"], *json.loads(c["aliases_json"] or "[]")]
         if c["id"] not in ids and not any(f and len(f) >= 2 and f in text for f in forms):
             continue
@@ -206,7 +209,9 @@ def cast(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]]) -> 
             item["habits"] = habits[c["canonical_name"]]
         item["_id"] = c["id"]
         out.append(item)
-    out = out[:30]
+    if len(out) > 30:  # who speaks here before who is only named
+        out.sort(key=lambda it: it["_id"] not in ids)
+        out = out[:30]
     # how the people of this stretch are related, as read by where it begins: a kin word's side or age in Chinese
     # (爺爺 or 外公) is judged against what the reading recorded, not guessed (ADR-094)
     if start is not None:
@@ -268,7 +273,8 @@ def notes(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]], be
     out.update(renderings(conn, book_id, part, glossary=glossary, volume=volume, revealed=revealed, compact=compact))
     names = visible_names(conn, book_id, end)
     ids = {x for p in part for x in p.get("_who", [])}
-    if style := style_payload(load_style(conn, book_id), text, [names[x] for x in ids if x in names]):
+    if style := style_payload(load_style(conn, book_id), text,  # (each speaker's own habits go with their card)
+                              {names[x]: names[x] for x in ids if x in names}):
         out["style"] = style
     if definitions:
         from ..memory.terms import definitions_for
@@ -276,6 +282,32 @@ def notes(conn: sqlite3.Connection, book_id: str, part: list[dict[str, Any]], be
         if defs := definitions_for(conn, book_id, text, end):
             out["term_definitions"] = defs
     return out
+
+
+def around(parts: list[list[dict[str, Any]]], prev: list[dict[str, Any]], before: int, after: int
+           ) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    """For each stretch, the paragraphs just before and just after it in the same chapter, to read and not to check
+    (``prev``: the ones before the first stretch, of a pass resumed after them)."""
+    flat = [*prev, *(p for part in parts for p in part)]
+    i = len(prev)
+    befores, afters = [], []
+    for part in parts:
+        href, j = part[0]["_href"], i + len(part)
+        befores.append([p for p in flat[max(0, i - before):i] if p["_href"] == href])
+        afters.append([p for p in flat[j:j + after] if p["_href"] == part[-1]["_href"]])
+        i = j
+    return befores, afters
+
+
+def chinese_payload(part: list[dict[str, Any]], before: list[dict[str, Any]], after: list[dict[str, Any]],
+                    people: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the reader of the Chinese alone gets (ADR-124): the translation and who is in the book — nothing of the
+    source, nor what was read from it (speakers, omitted subjects, renderings)."""
+    keep = ("name", "gender", "narrator", "relations")
+    return {"task": "chinese_read", **({"context_before": [{"zh": p["zh"]} for p in before]} if before else {}),
+            "paragraphs": [{"unit_id": p["unit_id"], "zh": p["zh"]} for p in part],
+            **({"context_after": [{"zh": p["zh"]} for p in after]} if after else {}),
+            "people": [{k: c[k] for k in keep if k in c} for c in people]}
 
 
 FIX_NOTE = ("對照校稿認為這段譯文有誤（見說明）。請對照原文與前後文判斷：說明正確就改正，只改那個錯，其他照舊；"

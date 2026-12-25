@@ -143,29 +143,29 @@ def test_linking_name_forms_merges_characters(conn, cfg, fixtures):
 
 
 def test_ambiguous_form_does_not_fuse_two_people(conn, cfg, fixtures):
-    """Real book: 「しまちゃん」 was both sisters' nickname; an automatic link must not merge the two entities."""
+    """Real book: 「ちーちゃん」 was both sisters' nickname; an automatic link must not merge the two entities."""
     book, _ = import_book(conn, cfg, fixtures["basic"])
     for ja, zh in [("高木", "高木"), ("たかぎ", "高木"), ("たかぎ妹", "高木妹妹"), ("たかさん", "小小姐"),
-                   ("しまちゃん", "小島")]:
+                   ("ちーちゃん", "小島")]:
         ensure_glossary(conn, book.id, ja, zh, category="character", origin="memory_update", first_unit_id=None)
     assert link(conn, book.id, "たかぎ", "高木", "nickname", origin="llm") == "accepted"
     assert link(conn, book.id, "たかさん", "たかぎ妹", "nickname", origin="llm") == "accepted"
-    assert link(conn, book.id, "しまちゃん", "高木", "nickname", origin="llm") == "accepted"
+    assert link(conn, book.id, "ちーちゃん", "高木", "nickname", origin="llm") == "accepted"
     # the same form now claimed for the sister: two established entities → a shared form, not a merge
-    assert link(conn, book.id, "しまちゃん", "たかぎ妹", "nickname", origin="llm", ordinal=40) == "shared"
+    assert link(conn, book.id, "ちーちゃん", "たかぎ妹", "nickname", origin="llm", ordinal=40) == "shared"
     groups = sorted(sorted(f["ja"] for f in fs) for fs in entity_forms(conn, book.id).values())
-    assert sorted(["たかぎ", "しまちゃん", "高木"]) in groups and sorted(["たかぎ妹", "たかさん"]) in groups
+    assert sorted(["たかぎ", "ちーちゃん", "高木"]) in groups and sorted(["たかぎ妹", "たかさん"]) in groups
     # the translation is told who it may refer to – once that use has been revealed
     gl = glossary_entries(conn, book.id)
-    early = glossary_payload(gl, "しまちゃん", upto=(1.0, 10))
-    late = glossary_payload(gl, "しまちゃん", upto=(1.0, 50))
+    early = glossary_payload(gl, "ちーちゃん", upto=(1.0, 10))
+    late = glossary_payload(gl, "ちーちゃん", upto=(1.0, 50))
     assert "may_refer_to" not in early[0]
     assert late[0]["may_refer_to"] == [{"ja": "高木", "zh": "高木"}, {"ja": "たかぎ妹", "zh": "高木妹妹"}]
     # the form is ambiguous for address-term attribution
     from ncte.memory.address import name_forms
 
     fmap, ambiguous = name_forms(conn, book.id)
-    assert "しまちゃん" in ambiguous and "しまちゃん" not in fmap
+    assert "ちーちゃん" in ambiguous and "ちーちゃん" not in fmap
     # a human may still merge; the sense then points into the form's own entity and disappears
     assert link(conn, book.id, "たかぎ妹", "高木", "alias", origin="human") == "accepted"
     assert conn.execute("SELECT count(*) FROM form_senses").fetchone()[0] == 0

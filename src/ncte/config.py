@@ -40,8 +40,8 @@ class OpenRouterConfig(_Strict):
     # "codex": the user's ChatGPT plan through the Codex CLI (`codex exec`), no key, nothing billed (ADR-071)
     # "agy": the Antigravity CLI raw-model proxy (`agy -p`, ADR-082) — disabled (ADR-105/117): Google's policy
     # prohibits repurposing the Antigravity harness as an external loop's raw model proxy.
-    # "agy_agent": Antigravity Translation Agent (ADR-118): runs unmodified `agy -p` with its full native agent
-    # environment, skills and `ncte` MCP tools in phase-scoped sessions (no tool stripping, no raw model proxy).
+    # "agy_agent": Antigravity Translation Agent (ADR-118): runs unmodified `agy -p` in phase-scoped sessions that
+    # take and answer tasks through the `ncte` MCP tools, apart from everything else on the computer (ADR-120).
     # "gemini": the Gemini API (Google AI Studio key, GEMINI_API_KEY), billed by Google per use (ADR-105)
     provider: Literal["openrouter", "fal", "claude", "agent", "local", "codex", "agy", "agy_agent", "gemini"] = "claude"
     base_url: str = "https://openrouter.ai/api/v1"
@@ -160,6 +160,13 @@ class ContextConfig(_Strict):
     proofread_passes: int | None = Field(None, ge=1, le=3)
     # each paragraph gets a verdict (what the source says, and whether the translation says it), so none is skipped
     proofread_verdicts: bool = False
+    # ADR-124: the Chinese is first read on its own, by a request that never sees the source, and that reading is then
+    # compared with the source: a model that sees both supplies what the Chinese leaves out and misses what a reader
+    # would take wrongly. Two requests per ``proofread_compare_units`` paragraphs. None: where it was measured (agy:
+    # ``proofread_chinese_first``); a pass on another company's model (``cross_proofread_model``) only on Claude
+    # (``cross_compares``, ADR-126), the others read as before
+    proofread_chinese_first: bool | None = None
+    proofread_compare_units: int = Field(16, ge=1)
     read_first: bool = True  # ADR-023: analyse + remember every scene first, then name, then translate
     # ADR-065: with read_first, a scene's analysis and memory update come from one request (prompts/scene_read);
     # off until an A/B shows the quality holds
@@ -230,11 +237,14 @@ class Config(_Strict):
 
 PROVIDERS = ("openrouter", "fal", "claude", "codex", "gemini", "local", "agy_agent")  # what NCTE_LLM_PROVIDER and the settings page choose
 
-# ADR-105: the Antigravity CLI is not offered. Google's Antigravity FAQ (a developer-forum reply of
+# ADR-105: the Antigravity CLI as a plain model source (``agy/…``) is not offered. Google's Antigravity FAQ (a developer-forum reply of
 # 2026-10-16, author's role not shown, says the FAQ is the current policy): headless `agy -p` is only for your own scripts and CI; wrapping it in third-party applications is not
 # supported under consumer plans and can lead to suspension. NCTE is such an application. The adapter stays (its tests
 # build it directly); choosing it anywhere (NCTE_LLM_PROVIDER, an ``agy/…`` step model, cross-proofreading) stops before
 # any request with this message.
+# ADR-117/118 (2026-12): the terms now allow running the unmodified CLI and extending it by MCP and skills, and still
+# forbid the raw model proxy; they do not say how a program that starts `agy -p` for the user counts. ``agy_agent`` is
+# offered on that reading, which the settings page and the README tell the user is ours.
 AGY_DISABLED = ("The direct Antigravity CLI (agy) raw-model provider is disabled: Google's Antigravity Terms of Service "
                 "and Antigravity FAQ (https://antigravity.google/terms, https://antigravity.google/docs/faq/) permit "
                 "running the unmodified CLI (`agy -p`) and MCP/skills, but prohibit repurposing the Antigravity harness "
@@ -380,11 +390,16 @@ AGY_AGENT_MODELS = (
 
 def use_agy_agent_models(cfg: Config) -> None:
     """Models for the Antigravity Translation Agent provider (ADR-118): drives unmodified ``agy -p`` with MCP + skill
-    in phase-scoped sessions (never uses raw ``agy/…`` direct proxy routing)."""
+    in phase-scoped sessions (never uses raw ``agy/…`` direct proxy routing). A step set to another source
+    (``codex/…``, ``claude/…``) keeps it: agy does the bulk, another company's model a check (ADR-120)."""
     o = cfg.openrouter
+
+    def keep(m: str | None) -> bool:
+        return _routed(m) and not str(m).startswith("agy/")
+
     o.model = f"agent/{o.agy_agent_model or AGY_AGENT_MODEL}"
-    o.stage_models = {}
-    o.review_model = None
+    o.stage_models = {k: v for k, v in o.stage_models.items() if keep(v)}
+    o.review_model = o.review_model if keep(o.review_model) else None
     o.fallback_models = []
     o.temperature = None
     o.reasoning_effort = o.reasoning_effort or "medium"
@@ -499,12 +514,31 @@ def proofread_passes(cfg: Config) -> int:
     return CLAUDE_PROOFREAD_PASSES if cfg.openrouter.provider in ("claude", "codex") else 1
 
 
+def proofread_chinese_first(cfg: Config) -> bool:
+    """Whether proofreading reads the Chinese on its own first (ADR-124): the setting, else on for agy's sessions."""
+    v = cfg.context.proofread_chinese_first
+    return v if v is not None else cfg.openrouter.provider == "agy_agent"
+
+
+CROSS_PROOFREAD = "proofread:cross"  # the step name of a proofreading pass on another company's model (ADR-082)
+CROSS_COMPARES = ("claude/",)  # the sources measured comparing beside the Chinese reading (ADR-126)
+
+
+def cross_compares(cfg: Config) -> bool:
+    """Whether the pass on another company's model gets the Chinese read on its own first, by the run's model, and
+    compares that with the source (ADR-126): where the run reads so (ADR-124) and that model was measured doing it. It
+    asks for 16 paragraphs at a time, four times the requests of a pass that reads as before."""
+    return proofread_chinese_first(cfg) and (cfg.review.cross_proofread_model or "").startswith(CROSS_COMPARES)
+
+
 READS_LIKE_ANALYSIS = ("scene_read", "speaker_lookback")  # steps that take scene_analyze's model and effort
 
 
 def reasoning_setting(cfg: Config, stage: str) -> str | None:
     """The reasoning setting a step's requests use: its own (``stage_reasoning``) or the run's (``reasoning_effort``).
     None = send nothing (the model's default)."""
+    if stage == CROSS_PROOFREAD and cross_compares(cfg):  # as measured, and the plan's use with it (ADR-126)
+        return cfg.openrouter.stage_reasoning.get(CROSS_PROOFREAD, "medium")
     stage = stage.split(":")[0]
     if stage in READS_LIKE_ANALYSIS and stage not in cfg.openrouter.stage_reasoning:
         stage = "scene_analyze"  # the one-request read (ADR-065) and the look back (ADR-104) think like the analysis
@@ -513,9 +547,6 @@ def reasoning_setting(cfg: Config, stage: str) -> str | None:
 
 
 JUDGING_STAGES = ("fix_check", "review", "proofread", "reader", "confirm", "verify")
-
-
-CROSS_PROOFREAD = "proofread:cross"  # the step name of a proofreading pass on another company's model (ADR-082)
 
 
 def stage_model(cfg: Config, stage: str, default: str) -> str:

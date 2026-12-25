@@ -132,7 +132,7 @@ def strip_placeholders(text: str) -> str:
 
 # A reading is stored with Unicode's own interlinear annotation characters — anchor, base, separator, reading,
 # terminator (U+FFF9 蒼 U+FFFA あお U+FFFB) — which never occur in a book's text, so the author's own 《》 (a title:
-# 「…、《亡雄の旅団》」) stay text everywhere. The model is shown the familiar 蒼《あお》 (for_model); what it quotes
+# 「…、《夜明けの旅団》」) stay text everywhere. The model is shown the familiar 蒼《あお》 (for_model); what it quotes
 # back may carry that form, so matching also drops a kana-only 《…》 right after a character.
 RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = "\ufff9", "\ufffa", "\ufffb"
 RUBY_MARKED = re.compile("\ufff9([^\ufffa\ufffb]*)\ufffa([^\ufffb]*)\ufffb")
@@ -156,13 +156,13 @@ _SPACING = re.compile(r"\s+")  # \s takes the ideographic space (U+3000) too
 def source_form(text: str) -> str:
     """A string the model gives as the book's words (a name, an alias, a term, a quote) as the book has it: the
     reading it may have been shown with dropped (婆《ばあ》 → 婆), placeholders dropped, the ends trimmed — the same
-    rule as ``match_text``, so the author's own 《亡雄の旅団》 stays. What is kept of such a string is this form."""
+    rule as ``match_text``, so the author's own 《夜明けの旅団》 stays. What is kept of such a string is this form."""
     return match_text(text).strip()
 
 
 def read_text(text: str) -> str:
-    """The text read with each reading in place of its base (〝下級精霊《ローエレメンタル》〟 → 〝ローエレメンタル〟; ruby on each
-    character joins up: 【火《サ》の《ラ》…霊《ー》】 → 【サラマンダー】), placeholders removed. A reading is the book's words
+    """The text read with each reading in place of its base (〝上級精霊《ハイエレメンタル》〟 → 〝ハイエレメンタル〟; ruby on each
+    character joins up: 【風《シ》の《ル》…霊《ド》】 → 【シルフィード】), placeholders removed. A reading is the book's words
     too: a term the book gives only as a reading is found here, not in ``match_text``."""
     return match_text(RUBY_MARKED.sub(r"\2", PH_RE.sub("", text)))
 

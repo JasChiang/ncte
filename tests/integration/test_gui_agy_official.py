@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import pytest
 
-from ncte.agent import agy_driver
+from ncte.agent import agy_driver, runner
 from ncte.agent.tasks import TaskQueue
 from ncte.config import AGY_AGENT_MODEL, load_config
 from ncte.gui.runner import Runner
@@ -130,11 +130,13 @@ def test_gui_agy_agent_runs_phase_sessions_and_pauses_cleanly(tmp_path, monkeypa
     monkeypatch.setattr(agy_driver, "agy_agent_status",
                         lambda: {"agy": "/usr/local/bin/agy", "mcp": True, "ready": True})
     phases_seen: list[str] = []
+    alive: list[bool | None] = []
     fake_model = FakeLLM(models=["agent/gemini-4-hydrogen-medium"], responders=RESPONDERS)
 
     def fake_session(workspace: Path, *, model: str, phase: str, max_tasks: int, stop: threading.Event,
                      scene_id=None, cwd=None):
         phases_seen.append(phase)
+        alive.append(runner.status(workspace).get("engine_alive"))  # what a session is told: false ends it at a gap
         q = TaskQueue(workspace)
         done = 0
         while done < max_tasks and not stop.is_set():
@@ -181,6 +183,9 @@ def test_gui_agy_agent_runs_phase_sessions_and_pauses_cleanly(tmp_path, monkeypa
         assert "translate" in phases_seen
         _, ov2 = call(f"/api/book/{bid}/overview")
         assert ov2["translated"] > 0
+        assert alive and all(alive)
+        after = runner.status(tmp_path / "ws")
+        assert after["status"] == "stopped" and not after.get("engine_alive")
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -215,11 +220,54 @@ def test_gui_agy_agent_pause_interrupts_cleanly(tmp_path, monkeypatch, fixtures)
         httpd.server_close()
 
 
+def test_gui_extraction_in_the_background_can_be_stopped(tmp_path, monkeypatch, fixtures):
+    """The page answers while the names are taken, no other work starts meanwhile, and taking them is never shown as
+    the book's own run (it was: "read only, finished", for a book nobody had read)."""
+    monkeypatch.setenv("NCTE_LLM_PROVIDER", "openrouter")
+    entered, go_on = threading.Event(), threading.Event()
+
+    def slow(payload, _req):
+        entered.set()
+        assert go_on.wait(20)
+        return {"names": [], "address": []}
+
+    fake = FakeLLM(models=["google/gemini-3.8-flash"], responders={**RESPONDERS, "official_extract": slow})
+    call, _, _, httpd = _make_site(tmp_path, fake_llm=fake)
+    try:
+        _, up = call("/api/upload", raw=fixtures["basic"].read_bytes(),
+                     headers={"X-Filename": quote(fixtures["basic"].name)})
+        bid = call("/api/import", {"upload": up["upload"]})[1]["book_id"]
+        zh = _make_zh_epub(tmp_path / "zh.epub")
+        assert call(f"/api/book/{bid}/official/import", raw=zh.read_bytes(), headers={"X-Filename": "zh.epub"})[0] == 200
+        assert call(f"/api/book/{bid}/official/extract", {})[0] == 200
+        assert entered.wait(10)
+        assert call(f"/api/book/{bid}/official")[1]["extract"]["running"] is True
+        run = call(f"/api/book/{bid}/run")[1]
+        assert run["run"] is None and run["busy"] is False and run["extracting"] is True
+        assert call(f"/api/book/{bid}/start", {})[0] != 200  # one thing at a time
+        assert call("/api/run/pause", {})[1]["pausing"] is True
+        go_on.set()
+        deadline = time.monotonic() + 20
+        while (x := call(f"/api/book/{bid}/official")[1]["extract"])["running"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert x["stopped"] is True and x["error"] is None
+        run = call(f"/api/book/{bid}/run")[1]
+        assert run["run"] is None and run["extracting"] is False
+    finally:
+        go_on.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtures):
     monkeypatch.setenv("NCTE_LLM_PROVIDER", "openrouter")
     zh_path = _make_zh_epub(tmp_path / "銀鑰匙_官方版.epub")
 
+    go = threading.Event()
+
     def fake_extract(payload, _req):
+        go.wait(30)  # still running when the page is told so
         pairs = payload["pairs"]
         hit = next((p for p in pairs if "銀の鍵" in p["ja"] and "銀鑰匙" in p["zh"]), None)
         if not hit:
@@ -250,8 +298,14 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
 
         # Extract official names & verify status count updated
         st, ex = call(f"/api/book/{bid}/official/extract", {})
-        assert st == 200 and ex["status"]["official_glossary"] >= 1
-        assert ex["names_applied"] >= 1
+        assert st == 200 and ex["running"] is True  # in the background: the page keeps answering meanwhile
+        go.set()
+        deadline = time.monotonic() + 30
+        while (now := call(f"/api/book/{bid}/official")[1])["extract"]["running"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert now["extract"]["error"] is None and now["extract"]["done"] == now["extract"]["total"] >= 1
+        assert now["extract"]["result"]["names_applied"] >= 1 and now["official_glossary"] >= 1
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -263,7 +317,9 @@ def test_gui_read_only_and_official_import_extract(tmp_path, monkeypatch, fixtur
     ("verify", "post_read"),
     ("naming", "post_read"),
     ("translate", "translate"),
-    ("proofread", "check"),
+    ("review", "check"),
+    ("chinese_read", "chinese"),  # never in a session that has seen the source (ADR-124)
+    ("proofread", "proofread"),
     ("reader", "check"),
     ("fix_check:proofread", "check"),
 ])

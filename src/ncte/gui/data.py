@@ -12,6 +12,7 @@ from ..epub.matter import book_matter, toc_labels
 from ..epub.units import RUBY_NOTATION, match_text, source_form
 from ..library import Book
 from ..memory.address import find_forms, name_forms
+from ..memory.visibility import relation_end
 from ..series import SERIES_SCOPE
 from ..translation.cache import latest_texts
 
@@ -281,7 +282,7 @@ def characters(conn: sqlite3.Connection, book: Book, *, series: bool = False) ->
         f"SELECT source_term, target_term FROM glossary WHERE {SERIES_SCOPE}", (book.id,))}
     from ..memory.repository import readings_of
 
-    said = readings_of(conn, book.id)  # readings the source annotates on a name (彩葉《いろは》)
+    said = readings_of(conn, book.id)  # readings the source annotates on a name (小春《こはる》)
     facts: dict[str, list[dict[str, Any]]] = defaultdict(list)
     from ..series import volume_of as _vol
     from ..series import volumes as _vols
@@ -398,6 +399,7 @@ def characters(conn: sqlite3.Connection, book: Book, *, series: bool = False) ->
         if vols.get(r["book_id"], 1.0) > here or r["a_id"] not in out or r["b_id"] not in out:
             continue
         this = r["book_id"] == book.id
+        end = relation_end(r, vols)  # ended in this volume: where; in an earlier one: before it starts; later: not yet
         for e in json.loads(r["evidence_json"] or "[]"):
             if e["kind"] == "passage" and ("passage", e["id"]) not in quotes:  # a paragraph cited as it stands
                 u = conn.execute("SELECT plain_text, ordinal FROM units WHERE id=?", (e["id"],)).fetchone()
@@ -406,7 +408,7 @@ def characters(conn: sqlite3.Connection, book: Book, *, series: bool = False) ->
         ev = [quotes[(e["kind"], e["id"])] for e in json.loads(r["evidence_json"] or "[]") if (e["kind"], e["id"]) in quotes]
         rels.append({"a": r["a_id"], "b": r["b_id"], "rel": r["relation_zh"], "a_is": r["a_is"], "b_is": r["b_is"],
                      "at": r["since_ordinal"] if this else -1,
-                     "until": (r["until_ordinal"] if this else -1) if r["until_ordinal"] is not None else None,
+                     "until": None if end is None or end[0] > here else end[1] if end[0] == here else -1,
                      "kind": r["kind"] or "identity", "certainty": r["certainty"] or "explicit", "origin": r["origin"],
                      "reason": r["reason"], "evidence": [{"quote": q, "zh": zh_of(q, o) if this else None, "at": o if this else -1}
                                                           for q, o in ev[:3]]})

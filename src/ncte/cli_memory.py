@@ -1107,7 +1107,7 @@ def style_show(epub: Annotated[str, typer.Argument()],
     book = _book(epub)  # selects the series database: read state.conn only afterwards
     style = load_style(state.conn, book.id)
     if as_json:
-        echo_json(style.model_dump())
+        echo_json(style.model_dump(exclude={"volumes"}))  # which volume set what is the program's record
     else:
         _print_style(style)
 
@@ -1130,6 +1130,7 @@ def style_set(epub: Annotated[str, typer.Argument()],
     style = load_style(conn, book.id)
     data = style.model_dump()
     data["auto"] = False  # a person changed it: kept from now on (ADR-053)
+    data["volumes"] = {}  # no volume's own any more
     if honorifics:
         if honorifics != data["honorifics"]:
             data["honorifics_reason"] = ""  # the model's reason was for its own choice
@@ -1328,6 +1329,8 @@ def official_import(
         return
     typer.echo(f"aligned {res['aligned']}/{res['ja_units']} Japanese units with 「{res['official_title']}」 "
                f"({res['zh_units']} Chinese units); voice examples: {res['voice_examples']}")
+    if res["doubtful"]:
+        typer.echo("  few paragraphs fit well: check that this is the same volume, before taking names from it")
     if "extract" in res:
         ex = res["extract"]
         typer.echo(f"  extracted: names {ex['names_applied']} (rejected {ex['names_rejected']}), "
@@ -1356,6 +1359,10 @@ def official_extract(
         return
     typer.echo(f"official extract ({res['chunks']} chunks): names {res['names_applied']} (rejected {res['names_rejected']}), "
                f"address {res['address_applied']} (rejected {res['address_rejected']}), voice examples {res['voice_examples']}")
+    if res["chunks_left"]:
+        typer.echo(f"{res['chunks_left']} chunks not asked yet: run it again to go on with them")
+    if res["refused"]:
+        typer.echo(f"{res['refused']} paragraphs left out: the model's content filter refused them")
 
 
 @official_app.command("status")

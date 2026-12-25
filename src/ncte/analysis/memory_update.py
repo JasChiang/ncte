@@ -142,12 +142,6 @@ def _card_for(conn: sqlite3.Connection, book_id: str, term: str, ref: str, chars
             conn.execute("UPDATE characters SET aliases_json=?, updated_at=? WHERE id=?",
                          (json.dumps([*aliases, term], ensure_ascii=False), utcnow(), ref))
             repo.note_forms(conn, ref, [term], book_id, ordinal)
-            if (repo.is_descriptive_name(c["canonical_name"])
-                    and not repo.is_descriptive_name(term)
-                    and not repo.placeholder_name(term)
-                    and not repo._HONORIFIC_SUFFIX_RE.search(term)
-                    and not term.startswith(("《", "「", "『"))):
-                repo.promote_character_name(conn, book_id, ref, term, ordinal=ordinal)
             # the next word for the same card in this answer starts from what is written now (not the old aliases)
             chars[ref] = conn.execute("SELECT * FROM characters WHERE id=?", (ref,)).fetchone()
         return ref, None
@@ -249,7 +243,9 @@ def apply_memory_update(conn: sqlite3.Connection, book_id: str, scene: sqlite3.R
                     for nm in (c["canonical_name"], *json.loads(c["aliases_json"] or "[]"))
                     if len(parts := re.split(r"[・･·]", nm)) >= 2
                 )
-                if not is_name_part:
+                if is_name_part:  # said so: a relative called by the family name alone would be missing here (ADR-121)
+                    rej(g.model_dump(), "part of a known person's full name: no card of its own (the rendering is kept)")
+                else:
                     _, created = repo.upsert_character(conn, book_id, term, name_zh=g.target_term, aliases=[],
                                                        unit_id=first, ordinal=ordinal[first], origin="memory_update")
                     stats["characters"] += int(created)

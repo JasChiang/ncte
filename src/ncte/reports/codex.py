@@ -14,9 +14,11 @@ from collections import Counter
 from html import escape
 from typing import Any
 
+from ..analysis.relations import told_by_members
 from ..epub.units import match_text
 from ..memory.entities import entity_forms, senses
 from ..memory.repository import card_label, findable, is_generic_extra_name
+from ..memory.visibility import relation_end
 from ..series import INF_POS, SERIES_SCOPE, Pos, volumes
 
 KIND_ZH = {"character": "人物", "organization": "團體", "place": "地點", "item": "物品", "skill": "技能", "term": "用語"}
@@ -173,12 +175,15 @@ def build_relations(conn: sqlite3.Connection, book_id: str, upto: Pos = INF_POS,
     attrs = [f for f in facts if not f["targets"]]
     char_by_rep = {c["id"]: c for c in chars if rep.get(c["id"]) == c["id"]}
     rel_ids: set[str] = {f["subject"] for f in rel} | {t for f in rel for t in f["targets"]}
-    for r in conn.execute(f"SELECT book_id, a_id, b_id, since_ordinal, until_ordinal FROM relations WHERE {SERIES_SCOPE}",
-                          (book_id,)):
-        vp = (vols.get(r["book_id"], 1.0), r["since_ordinal"])
-        if vp >= upto:
-            continue
-        if r["until_ordinal"] is not None and (vols.get(r["book_id"], 1.0), r["until_ordinal"]) <= upto:
+    holding = [r for r in conn.execute(f"SELECT * FROM relations WHERE {SERIES_SCOPE}", (book_id,))
+               if (vols.get(r["book_id"], 1.0), r["since_ordinal"]) < upto
+               and ((end := relation_end(r, vols)) is None or end > upto)]
+    members_of: dict[str, set[str]] = {}
+    for m in conn.execute(f"SELECT group_id, member_id FROM group_members WHERE {SERIES_SCOPE}", (book_id,)):
+        members_of.setdefault(str(m[0]), set()).add(str(m[1]))
+    said_by_members = told_by_members(holding, members_of)  # 「隨從們」 once every one of them is on the map (ADR-121)
+    for i, r in enumerate(holding):
+        if i in said_by_members:
             continue
         rel_ids.add(rep.get(r["a_id"], r["a_id"]))
         rel_ids.add(rep.get(r["b_id"], r["b_id"]))

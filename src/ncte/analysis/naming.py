@@ -85,33 +85,30 @@ def char_names(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
 
 
 def promote_descriptive_cards(conn: sqlite3.Connection, book_id: str) -> int:
-    """Promote descriptive ``canonical_name`` cards whose aliases already contain a proper character name."""
+    """A card known by a description (「黒髪の女性」) takes the person's name when it is among its other names and marked
+    as one: the model's link calls it the full name, or it is written as one (given name・family name). Which of
+    several words is the name is not the program's to choose (組合長 is no description and no name either): without
+    such a mark, or with two, the card keeps the words the book first gave (ADR-121). While reading, the model says
+    so itself (``other_forms`` of kind ``name``, ADR-109)."""
     from ..memory import repository as repo
 
     promoted = 0
     for c in conn.execute("SELECT * FROM characters WHERE book_id=?", (book_id,)).fetchall():
         if not repo.is_descriptive_name(c["canonical_name"]):
             continue
-        aliases = [a for a in json.loads(c["aliases_json"] or "[]")
-                   if a and not repo.is_descriptive_name(a) and not repo.placeholder_name(a)
-                   and not repo._HONORIFIC_SUFFIX_RE.search(a) and not a.startswith(("《", "「", "『"))]
-        if not aliases:
-            continue
-        ranked: list[tuple[tuple[int, int, int], str, str | None]] = []
-        for a in aliases:
+        names: dict[str, str | None] = {}
+        for a in json.loads(c["aliases_json"] or "[]"):
+            if not a or repo._HONORIFIC_SUFFIX_RE.search(a) or a.startswith(("《", "「", "『")):
+                continue
             g = conn.execute(f"SELECT target_term, category, form_type FROM glossary WHERE {SERIES_SCOPE} "
                              "AND source_term=? ORDER BY verified DESC, id LIMIT 1", (book_id, a)).fetchone()
-            if g is None or g["category"] != "character":
-                continue
-            ft_rank = 0 if g["form_type"] in ("official", "full") else (1 if g["form_type"] == "short" else 2)
-            dot_rank = 0 if any(sep in a for sep in ("・", "･", "·")) else 1
-            ranked.append(((ft_rank, dot_rank, -len(a)), a, g["target_term"]))
-        if not ranked:
+            if g is not None and g["category"] == "character" and (
+                    g["form_type"] == "full" or any(dot in a for dot in "・･·")):
+                names[a] = g["target_term"]
+        if len(names) != 1:
             continue
-        ranked.sort(key=lambda x: x[0])
-        _, best, best_zh = ranked[0]
-        if repo.promote_character_name(conn, book_id, c["id"], best, new_zh=best_zh):
-            promoted += 1
+        (name, zh), = names.items()
+        promoted += repo.promote_character_name(conn, book_id, c["id"], name, new_zh=zh)
     return promoted
 
 
@@ -369,6 +366,7 @@ def _fix_character(conn: sqlite3.Connection, book_id: str, cid: str, option: dic
             aliases.append(form)
         conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=?, aliases_json=?, updated_at=? WHERE id=?",
                      (option["name_ja"], option["name_zh"], json.dumps(aliases, ensure_ascii=False), utcnow(), cid))
+        repo.follow_name(conn, book_id, c["canonical_name"], option["name_ja"])
         other = conn.execute("SELECT canonical_name, display_name_zh FROM characters WHERE id=?",
                              (option.get("other_id"),)).fetchone()
         if other is not None:
@@ -418,8 +416,8 @@ def flag_collisions(conn: sqlite3.Connection, book_id: str) -> int:
 
 
 def _set_full_names(conn: sqlite3.Connection, book_id: str, term: str, old_zh: str, zh: str) -> None:
-    """A given name decided alone (ノエル) also changes the full names that contain it (ノエル・ランメル
-    諾艾兒·朗梅爾 → 諾艾爾·朗梅爾, ノルデン魔法王国): unconfirmed glossary entries and character display names."""
+    """A given name decided alone (ノエル) also changes the full names that contain it (ノエル・ベルモン
+    諾艾兒·貝爾蒙 → 諾艾爾·貝爾蒙, ノルデン魔法王国): unconfirmed glossary entries and character display names."""
     if not old_zh or old_zh == zh:
         return
 

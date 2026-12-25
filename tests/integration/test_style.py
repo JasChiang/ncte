@@ -21,7 +21,7 @@ def test_payload_filters_voices():
     st = SeriesStyle(honorifics="omit", rules=["先輩一律譯「學姊」"], voices={"ミナ": "有禮貌的敬語", "リリア": "王族口吻"})
     p = style_payload(st, "「カイト、遅いですよ」とミナ")
     assert p["rules"] == ["先輩一律譯「學姊」"] and p["voices"] == {"ミナ": "有禮貌的敬語"} and "省略" in p["honorifics"]
-    assert style_payload(st, "無名", ["リリア"])["voices"] == {"リリア": "王族口吻"}
+    assert style_payload(st, "無名", {"リリア": "リリア"})["voices"] == {"リリア": "王族口吻"}
 
 
 def test_style_reaches_every_volume_request(conn, cfg, fixtures):
@@ -217,14 +217,15 @@ def test_the_model_chooses_a_house_style_after_reading_unless_a_person_set_one(c
         asked.append(payload)
         ref = payload["characters"][0]["ref"]
         return {"honorifics": "explicit", "honorifics_reason": "t", "rules": ["身分敬稱「様」譯作「大人」"],
-                "habits": [{"ref": ref, "habit_ja": "〜っす", "render_zh": "〜啦", "note": ""}]}
+                "habits": [{"ref": ref, "habit_ja": "〜っす", "render_zh": "〜啦", "note": ""}],
+                "pronouns": [{"ref": ref, "pronoun": "牠", "note": "是貓"}]}
 
     llm = FakeLLM(responders={**RESPONDERS, "house_style": house})
     book, _, _ = run_book(conn, cfg, fixtures["basic"], llm, mode="context")
     assert asked and "address_forms" in asked[0] and asked[0]["characters"][0]["lines"]
     st = load_style(conn, book.id)
     assert st.auto and st.honorifics == "explicit" and st.rules == ["身分敬稱「様」譯作「大人」"]
-    assert any("〜っす" in v for v in st.voices.values())
+    assert any("〜っす" in v and v.startswith("指這個角色的代名詞，全書用「牠」（是貓）") for v in st.voices.values())
     save_style(conn, book.id, SeriesStyle(honorifics="omit"))  # a person's choice
     run_book(conn, cfg, fixtures["basic"], llm, mode="context", force=True)
     assert load_style(conn, book.id).honorifics == "omit"  # kept

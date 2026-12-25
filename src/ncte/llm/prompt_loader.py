@@ -35,9 +35,9 @@ def translation_prompt(cfg: Config, model: str) -> Prompt:
         return replace(prompt, task="translate-plamo", version=FORMAT_VERSION)
     return prompt
 
-TASKS = ("translate", "scene_analyze", "memory_update", "scene_read", "naming", "review", "verify", "reader",
+TASKS = ("translate", "scene_analyze", "memory_update", "scene_read", "naming", "shared_words", "review", "verify", "reader",
          "relations",
-         "confirm", "impressions", "proofread", "house_style", "fix_check", "scene_windows", "terms",
+         "confirm", "impressions", "proofread", "proofread_compare", "chinese_read", "house_style", "fix_check", "scene_windows", "terms",
          "terms_candidates", "gender_gaps", "false_friends", "speaker_lookback", "official_extract")
 
 

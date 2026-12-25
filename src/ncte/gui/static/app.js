@@ -62,7 +62,7 @@ async function libraryView() {
       ${k.provider === "agy"
         ? step(1, false, "換一種連線方式", `直接把 Antigravity（agy）當後端代理的連線方式已停用。請到<a href="#/settings">設定</a>改用 Antigravity Translation Agent（agy + MCP）或 Gemini API。`)
         : k.provider === "agy_agent"
-        ? step(1, k.set, "找到 Antigravity（agy + MCP）", k.set ? "已就緒：以官方完整 Agent 環境透過 MCP 執行翻譯，NCTE 不另外收費。" : `請先確認已安裝並登入 <code>agy</code>，且已執行 <code>agy mcp add ncte &lt;ncte執行檔&gt; mcp</code>；或到<a href="#/settings">設定</a>查看詳情。`)
+        ? step(1, k.set, "找到 Antigravity（agy + MCP）", k.set ? "已就緒：啟動未修改的 agy，透過 MCP 執行翻譯，NCTE 不另外收費。" : `請先確認已安裝並登入 <code>agy</code>，且已執行 <code>agy mcp add ncte &lt;ncte執行檔&gt; mcp</code>；或到<a href="#/settings">設定</a>查看詳情。`)
         : k.provider === "gemini"
         ? step(1, k.set, "設定 Gemini API 金鑰", k.set ? "已設定。" : `NCTE 直接連 Google 的 Gemini API，費用由 Google 依用量向你收。<a href="#/settings">去設定</a>（到 Google AI Studio 建立金鑰）。`)
         : k.provider === "codex"
@@ -137,11 +137,11 @@ async function settingsView() {
     <p class="issue">${esc(k.disabled || "")}</p>
     <p class="small">出處：Google 的 <a href="https://antigravity.google/docs/faq/" target="_blank" rel="noopener">Antigravity 常見問題</a>。在下方「連線方式」改選「Antigravity Translation Agent（agy + MCP）」或「Gemini API」，按套用。</p></div>`;
   const agyAgentCard = `<div class="card"><strong>Antigravity Translation Agent（agy + MCP）</strong>
-    <p>保留官方完整的 <code>agy</code> Agent 執行環境與內建工具，按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 <code>agy -p</code> 透過 <code>ncte</code> MCP 工具完成任務；NCTE 負責記憶管理、防劇透可見性、結構驗證與程式 QA。不需要 API 金鑰，NCTE 不另外收費。</p>
+    <p>按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 <code>agy -p</code> 透過 <code>ncte</code> MCP 工具完成任務；NCTE 負責記憶管理、防劇透可見性、結構驗證與程式 QA。不需要 API 金鑰，NCTE 不另外收費。工作對話在空的暫存資料夾裡執行，只能領題、交卷和讀題目檔，不能執行指令、寫檔或上網。</p>
     <p>${k.agy ? `${chip("c-ok", "找到 agy")} <span class="small muted">${esc(k.agy)}</span>` : `${chip("c-warn", "找不到 agy")} 請先安裝並登入 Antigravity CLI（<code>agy</code>）。`}
       ${k.mcp === true ? chip("c-ok", "已註冊 ncte MCP") : k.mcp === false ? `${chip("c-warn", "尚未註冊 ncte MCP")} <span class="small">請在終端機執行 <code>agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp</code></span>` : chip("c-unk", "無法檢查 MCP 狀態")}</p>
     <p class="small">模型：<select id="agyModel">${(k.agy_models || []).map(m => `<option value="${esc(m.id)}" ${k.agy_model === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select> <button class="btn" id="saveAgyModel">儲存模型</button></p>
-    <p class="small muted">合規說明：此模式不拔除官方工具、不做 raw model proxy，符合 Google <a href="https://antigravity.google/terms" target="_blank" rel="noopener">Antigravity 服務條款</a>。</p></div>`;
+    <p class="small muted">條款說明：Google 的 <a href="https://antigravity.google/terms" target="_blank" rel="noopener">Antigravity 條款</a>允許執行未修改的 <code>agy -p</code> 與 MCP，禁止當成模型轉接器；沒有明文說到由另一個程式代為啟動。NCTE 只啟動未修改的 <code>agy</code>，這是我們的理解，不是 Google 的保證。</p></div>`;
   view.innerHTML = `<h2>設定</h2>
     ${claude ? claudeCard : local ? localCard : codex ? codexCard : agy ? agyCard : agyAgent ? agyAgentCard : `<div class="card"><strong>${label} 金鑰</strong>
     ${fal ? "" : gemini ? `<p>NCTE 直接連 Google 的 Gemini API（Google AI Studio 金鑰），預設用 <code>gemini/gemini-3.8-flash</code>。費用由 Google 依用量向你收，NCTE 不另外收費。</p>
@@ -157,13 +157,13 @@ async function settingsView() {
     <p class="muted small">只存在這台電腦的 ${esc(k.file)}，不會顯示在畫面上，也不會寫進紀錄。</p>
     <div id="bal"></div></div>`}
     ${k.cross && k.cross.options.length ? `<div class="card"><strong>交叉校稿</strong>
-    <p>最後一輪校稿交給另一家公司的模型看：同一個模型讀偏的地方，它自己校稿常常看不出來，換一家較容易發現。修改與驗收仍由原本的模型做。</p>
+    <p>最後一輪校稿交給另一家公司的模型看：同一個模型讀偏的地方，它自己校稿常常看不出來，換一家較容易發現。修改與驗收仍由原本的模型做。${agyAgent && k.cross.options.some(o => o.model.startsWith("claude/")) ? "選 Claude Opus 時，agy 先單獨讀中文，Claude 再對照原文找錯。" : ""}</p>
     <p><select id="cross"><option value="">關閉（預設）</option>${k.cross.options.map(o => `<option value="${esc(o.model)}" ${k.cross.model === o.model ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select> <button class="btn" id="saveCross">套用</button></p>
     <p class="small muted">打開後會用到那個方案的額度，書的內容也會送到那家公司（${esc(k.cross.options.map(o => o.company).join("、"))}）。沒打開時，驗收報告會寫明這本書只用同一家的模型校稿。</p></div>` : ""}
     <div class="card"><strong>翻譯設定</strong><p>模型與推理程度用預設（目前測試結果最好的組合），不需要選。${plan ? "" : "預算上限會依每本書估價的「最多」金額自動設定，到了會先停下來問你。"}</p></div>
     <details class="card" ${plan ? "" : "open"}><summary><strong>連線方式</strong> <span class="muted small">有 Claude 訂閱用 Claude 方案；沒有的話用 OpenRouter 付費</span></summary>
     <p><select id="provider"><option value="claude" ${claude ? "selected" : ""}>Claude 方案（用 Claude 訂閱額度，不需金鑰；建議）</option>
-    <option value="agy_agent" ${agyAgent ? "selected" : ""}>Antigravity Translation Agent（agy + MCP，官方完整環境，不需金鑰）</option>
+    <option value="agy_agent" ${agyAgent ? "selected" : ""}>Antigravity Translation Agent（agy + MCP，不需金鑰）</option>
     <option value="codex" ${codex ? "selected" : ""}>Codex（ChatGPT 方案，用 ChatGPT 訂閱額度，不需金鑰；實驗）</option>
     <option value="gemini" ${gemini ? "selected" : ""}>Gemini API（Google AI Studio 金鑰，Google 依用量收費）</option>
     <option value="openrouter" ${!fal && !plan && !gemini ? "selected" : ""}>OpenRouter（Gemini，需要金鑰並儲值）</option>
@@ -260,7 +260,18 @@ async function overviewView(id) {
   await runCard(id, o);
   await officialCard(id);
 }
-async function officialCard(id) {
+// how far taking the official names is, or how it ended
+function offExtractText(x) {
+  if (!x) return "";
+  if (x.running) return ` 抽取官方譯名中：${x.done} / ${x.total || "…"}（可以離開這一頁，會繼續做）`;
+  if (x.error) return " 抽取失敗：" + esc(x.error);
+  const n = x.result ? `寫入譯名 ${x.result.names_applied} 筆、稱呼 ${x.result.address_applied} 筆${x.result.refused ? `；有 ${x.result.refused} 段被模型的內容過濾擋下，沒有抽取` : ""}` : "";
+  const left = x.result ? x.result.chunks_left : 0;
+  return left ? ` 還有 ${left} 批沒問到（${x.stopped ? "已停止" : "請求失敗或達到預算上限"}），${n}；再按一次會從停下的地方接著做` : ` 完成：${n}`;
+}
+let offPoll = null;
+async function officialCard(id, wasRunning = false) {
+  clearTimeout(offPoll);
   const box = $("#officialcard"); if (!box) return;
   let st;
   try { st = await api(`book/${id}/official`); } catch { return; }
@@ -268,9 +279,11 @@ async function officialCard(id) {
     <p class="small">${st.aligned
       ? `官方版：<b>${esc(st.official_title || "")}</b>・對齊 <b>${st.aligned_units}</b> 段・官方譯名 <b>${st.official_glossary}</b> 筆・官方稱呼 <b>${st.official_address}</b> 筆・口吻範例 <b>${st.voice_examples}</b> 句`
       : "尚未對齊官方中文版。先用「只讀建立系列記憶」讀完這集日文原書，再上傳同集官方繁中 EPUB 進行對齊。"}</p>
+    ${st.doubtful ? `<p class="small issue">對得好的段落不到一半，這本中文版可能不是同一集。請先確認，再抽取譯名；拿錯集會把錯的名字和口吻帶進翻譯。</p>` : ""}
     <p class="small"><label class="btn">上傳並對齊官方繁中 EPUB<input type="file" id="offFile" accept=".epub" hidden></label>
       ${st.aligned ? ` <button class="btn" id="offExtract">從對齊段落抽取官方譯名與稱呼</button>` : ""}
-      <span id="offMsg" class="muted"></span></p>
+      <span id="offMsg" class="muted">${offExtractText(st.extract)}</span>
+      ${st.extract && st.extract.running ? `<button class="btn" id="offStop">停止</button>` : ""}</p>
     <p class="small muted">優先序：人工修改 &gt; 官方中文版 &gt; 模型自動定名。兩邊逐字出現才會寫入。</p></details>`;
   const f = $("#offFile");
   if (f) f.onchange = async () => {
@@ -289,14 +302,17 @@ async function officialCard(id) {
     } catch (e) { msg.textContent = " 對齊失敗：" + e.message; }
   };
   const ex = $("#offExtract");
-  if (ex) ex.onclick = async () => {
-    const msg = $("#offMsg"); msg.textContent = " 抽取官方譯名中…";
-    try {
-      const data = await api(`book/${id}/official/extract`, {});
-      toast(`寫入譯名 ${data.names_applied} 筆、稱呼 ${data.address_applied} 筆`);
-      officialCard(id);
-    } catch (e) { msg.textContent = " 抽取失敗：" + e.message; }
-  };
+  if (ex) {
+    ex.disabled = !!(st.extract && st.extract.running);
+    ex.onclick = async () => {
+      try { await api(`book/${id}/official/extract`, {}); overviewView(id); }
+      catch (e) { $("#offMsg").textContent = " 抽取失敗：" + e.message; }
+    };
+  }
+  const halt = $("#offStop");
+  if (halt) halt.onclick = async () => { await api("run/pause", {}); toast("會在目前這個請求完成後停止"); };
+  if (st.extract && st.extract.running) offPoll = setTimeout(() => officialCard(id, true), 3000);
+  else if (wasRunning) overviewView(id);  // ended: the start card and the counts change too
 }
 async function runCard(id, o) {
   clearTimeout(poll);
@@ -352,6 +368,7 @@ async function runCard(id, o) {
       ${bars}<div style="margin-top:10px">${action} ${exportBtns}</div>`;
   }
   if (p.elsewhere && (!r || r.status !== "running_elsewhere")) body += `<p class="muted small">${esc(p.elsewhere.source)}正在翻譯同系列的另一本，同一個系列一次只能翻一本。</p>`;
+  else if (p.extracting) body += `<p class="muted small">正在抽取官方譯名，完成或停止後才能開始翻譯。</p>`;
   else if (p.other_busy && !p.elsewhere) body += `<p class="muted small">另一本書正在翻譯，同時只能翻一本。</p>`;
   card.innerHTML = body;
   const on = (sel, fn) => { const b = card.querySelector(sel); if (b) b.onclick = fn; };
@@ -682,7 +699,7 @@ async function peopleView(id) {
 }
 // relations of one person as known at the slider position (begun, not yet replaced), each with its source quote
 // a source line with the translation of its paragraph under it (both languages, for comparison)
-// the readings the source annotates on a name (彩葉《いろは》): small, next to the name
+// the readings the source annotates on a name (小春《こはる》): small, next to the name
 // a card's names as known at the reading position (``names``: from where each holds, ADR-103): a name revealed later
 // is never shown before it; a card one of several with the same words, or of another time, carries its tag
 function namesAt(c, upto = Infinity) {

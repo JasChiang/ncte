@@ -22,6 +22,7 @@ NCTE 把日文 EPUB 小說翻成臺灣繁體中文，主要是輕小說。
 
 > **Google Antigravity（`agy`）的合規用法：請走 MCP + Skill，不當後端代理**
 > - Google 最新的 [Antigravity 條款](https://antigravity.google/terms) 與 [常見問題](https://antigravity.google/docs/faq/) 允許在個人電腦上執行未修改的 `agy -p` 與 MCP／Skill，但明確禁止把 Antigravity harness 改造成外部迴圈或推論後端的「raw model proxy」。
+> - 條款沒有明文說到「由另一個程式（像 NCTE）代為啟動 `agy -p`」算哪一種。NCTE 的做法是只啟動未修改的 `agy`、由它自己透過 MCP 領題作答；這是我們對條款的理解，不是 Google 的保證。介意帳號風險的話，請用其他來源。
 > - 因此 NCTE 維持停用直接把 `agy` 當成模型後端的 `NCTE_LLM_PROVIDER=agy`；若要用 Antigravity 翻譯，請改走官方支援的 MCP 模式：`agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp`（搭配本 repo 內建的 `.agents/skills/ncte-translate`），讓 `agy` 本體自主呼叫 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 完成翻譯。
 > - 若要讓 NCTE 直接發 API 呼叫 Gemini，請選 **Gemini API（Google AI Studio 金鑰）**。
 
@@ -46,6 +47,7 @@ flowchart LR
 3. **覆核**：「覆核」是模型帶前後文，把下面這些判斷再看一次：
    - 模型自己標出沒把握的判斷；
    - 證據核對不過的判斷；
+   - 理由和答案對不上的台詞：理由寫的是某人，選的說話者卻是另一人；
    - 只有稱呼、沒有名字的人物（例如「姊姊」是不是某位已知角色）；
    - 兩張人物卡被用了同一個名字或描述時，是不是同一人；
    - 群體的成員；
@@ -54,7 +56,7 @@ flowchart LR
    覆核之後，模型做三件事：
    - 歸納人物關係。如果原文寫明是父親還是母親那邊、哥哥還是弟弟，關係裡也寫明，翻譯照著選詞。如果沒寫明，就用不選邊的說法。
    - 整理術語：書中反覆出現的詞在這本書裡的意思，附原文證據。翻譯與對照校稿遇到這個詞時，會附上這個意思。
-   - 定名：決定譯名。「譯名」是名字與稱呼的中文譯法。
+   - 定名：決定譯名。「譯名」是名字與稱呼的中文譯法。原文不同的術語用了同一個中文詞時，再問一次是不是不同的東西、要不要分開。
 4. **翻譯**：一個場景一個請求。請求只附「讀到這裡為止」已知的資訊，所以不劇透。
 5. **檢查、審稿**：
    - 程式檢查殘留假名、簡體字、你／妳等問題。模型確認後修正。
@@ -108,7 +110,7 @@ flowchart TD
 | 讀場景 | 一場一場讀。記下誰說的、對誰說，人物、性別、敘述人稱，主詞省略時是誰做的，以及沒把握的疑問 | 誰對誰說、人物資料、疑問 |
 | 整理記下的內容 | 從同一場整理出事實、摘要、誰怎麼叫誰、文中寫明的關係、文字遊戲。每筆都附原文證據 | 事實、摘要、稱呼、文字遊戲 |
 | 覆核 | 把沒把握的判斷帶前後文再看一次 | 改正後的說話者與性別、疑問的回答 |
-| 歸納 | 看完全書，再整理四件事：人物關係、主要角色的口吻、全書的敬稱與說話習慣（體例）、反覆出現的術語在這本書裡的意思 | 關係、口吻、體例、術語意思 |
+| 歸納 | 看完全書，再整理四件事：人物關係、主要角色的口吻、全書的敬稱與說話習慣（體例；不是人類的角色也定下用「他」還是「牠」）、反覆出現的術語在這本書裡的意思 | 關係、口吻、體例、術語意思 |
 | 定名 | 決定名字與稱呼的中文 | 譯名 |
 | 翻譯 | 一個場景一個請求，帶著到這裡為止記下的內容 | 譯文、譯者自己標的疑點 |
 | 確認、審稿 | 程式和譯者標出疑點。模型帶前後文確認後審稿 | 要修的問題 |
@@ -294,6 +296,8 @@ flowchart LR
 
 如果要用，在網頁設定裡打開。
 
+**用 Antigravity 翻譯、選「Claude Opus」交叉校稿時（ADR-126）**：對照校稿分成兩個模型做。`agy` 先單獨讀中文，Claude 再拿讀到的內容對照原文找錯；修改與驗收仍由 `agy` 做。其他模型的交叉校稿還沒有量過這種做法，照原本的方式一步校完。
+
 ### 每本書用了多少額度
 Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗（5 小時、每週）已經用到幾 %。書的總覽頁（和 `ncte report --book …`）顯示兩項：這本書從第一個請求到最後一個請求用掉了幾 %，以及 token 數。
 
@@ -303,13 +307,13 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 - 如果中途額度重置，會從 0 重新累加。
 
 ### 讓 agent 自己回答（Antigravity `agy`／Claude Code／Codex + MCP）
-- **Antigravity（`agy`，合規無灰線）**：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
+- **Antigravity（`agy`）**（條款說明見最上方）：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
   ```bash
   agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
   ```
   本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以：
-  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。
-  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only]`，或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
+  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。每個 `agy` 工作對話都在空的暫存資料夾裡執行，只能領題、交卷和讀題目檔，不能執行指令、寫檔、上網或讀 `.env`。
+  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only] [--cross-proofread claude/opus]`（最後一項讓另一家的模型做對照校稿，也可以寫 `codex/gpt-6.1-sol`；會用到那個方案的額度；網頁在「設定 → 交叉校稿」選），或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
 - **Claude Code／Codex**：
   - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
   - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
@@ -602,6 +606,12 @@ ncte glossary define ./samples/book.epub 詞 "意思"     # 自己寫某個術�
 | OpenRouter／fal | 一輪 | 每一輪都要付費 |
 
 要改輪數，設 `context.proofread_passes`（1–3；設定檔寫了就照設定檔），或在指令加 `--passes`（ADR-066）。
+
+**先單獨讀中文，再對照原文（ADR-124）**：用 Antigravity（`agy`）翻譯時，對照校稿分兩步，每次 16 段：
+1. 模型只看中文，寫下讀起來是誰、對誰、做了什麼，以及讀到哪裡會停下來。
+2. 另一個工作對話拿這份紀錄和原文比對。對不起來的地方就是讀者會讀錯的地方，交回翻譯修正，再對照原文驗收。用詞不順的小問題也一起修（ADR-125）。
+
+模型同時看到日文與中文時，會替中文補上它沒寫的主詞，所以看不出讀者會接錯人。每一段都開新的工作對話，因為同一個對話接著做好幾段會越看越粗。這樣比較慢：一千段大約 15 分鐘（同時 5 個對話）。其他連線方式沒有量過，維持一步。要自己開關，設 `context.proofread_chinese_first: true／false`。交叉校稿的那一輪，只有選 Claude 時分兩步（ADR-126）。
 
 **自動審稿**：由設定 `review.automatic_review: off | flagged_only | all` 控制。預設只審被程式 QA 或說話者衝突標記的單元，最多一輪。審稿看前後各 5 段，以及每句的說話者。
 

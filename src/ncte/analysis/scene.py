@@ -571,44 +571,53 @@ def story_so_far(conn: sqlite3.Connection, book_id: str, scene: sqlite3.Row) -> 
     return out
 
 
+RELATIONS_SO_FAR = 6  # per character
+
+
 def _relations_so_far(conn: sqlite3.Connection, book_id: str, before: int) -> dict[str, list[str]]:
     """Relations noted before this scene, by character: 「高木的妹妹」 tells the reader of the sister's own story who
     「姉ちゃん」 is (a translator knows who is whose sister)."""
     from ..series import pos, volume_of, volumes
 
-    names = {r["id"]: repo.model_name(r) for r in repo.characters(conn, book_id)}
+    names = vis.visible_names(conn, book_id, before - 1)  # as known here: never a name revealed later
     hz = pos(conn, book_id, before)
     vols = volumes(conn)
     cur_vol = volume_of(conn, book_id)
-    entries: dict[str, list[tuple[tuple[float, int, int, int], str]]] = {}
-    est_lines: dict[tuple[str, str], set[str]] = {}
+    # who someone is to the other (妹妹, 同學) is no more undone by a later reading than by another relation: every such
+    # line stays, the model sees them in story order. Only how they feel about each other is replaced by the latest
+    entries: dict[str, list[tuple[bool, tuple[float, int, int, int], str]]] = {}
+    said: dict[tuple[str, str], set[str]] = {}
     for idx, r in enumerate(vis.visible_relations(conn, book_id, before - 1)):
         r_pos = (vols.get(r["book_id"], 1.0), int(r["since_ordinal"]))
         if r_pos >= hz:
             continue
-        if r["until_ordinal"] is not None and (vols.get(r["book_id"], 1.0), int(r["until_ordinal"])) < hz:
-            continue
         for me, other, role in ((r["a_id"], r["b_id"], r["a_is"]), (r["b_id"], r["a_id"], r["b_is"])):
             if me in names and other in names:
                 line = f"{names[other]}的{role or r['relation_zh']}"
-                est_lines.setdefault((me, other), set()).add(line)
-                entries.setdefault(me, []).append(((r_pos[0], r_pos[1], 0, idx), line))
-    latest_note: dict[tuple[str, str], tuple[int, int, str]] = {}
-    for r in conn.execute("SELECT id, a_id, b_id, a_is, b_is, relation_zh, first_ordinal FROM relation_notes "
+                said.setdefault((me, other), set()).add(line)
+                entries.setdefault(me, []).append((r["kind"] != "feeling", (*r_pos, 0, idx), line))
+    latest_feeling: dict[tuple[str, str, str], tuple[tuple[float, int, int, int], str]] = {}
+    for r in conn.execute("SELECT id, a_id, b_id, a_is, b_is, relation_zh, kind, period, first_ordinal FROM relation_notes "
                           "WHERE book_id=? AND first_ordinal<? ORDER BY first_ordinal ASC, id ASC", (book_id, before)):
+        at = (cur_vol, int(r["first_ordinal"]), 1, int(r["id"]))
         for me, other, role in ((r["a_id"], r["b_id"], r["a_is"]), (r["b_id"], r["a_id"], r["b_is"])):
-            if me in names and other in names:
-                latest_note[(me, other)] = (
-                    int(r["first_ordinal"]), int(r["id"]), f"{names[other]}的{role or r['relation_zh']}")
-    for (me, other), (ord_, nid, line) in latest_note.items():
-        if line in est_lines.get((me, other), ()):
-            continue
-        entries.setdefault(me, []).append(((cur_vol, ord_, 1, nid), line))
+            if me not in names or other not in names:
+                continue
+            line = f"{names[other]}的{role or r['relation_zh']}"
+            if r["kind"] == "feeling":
+                latest_feeling[(me, other, r["period"] or "")] = (at, line)
+            elif line not in said.get((me, other), ()):
+                entries.setdefault(me, []).append((True, at, line))
+    for (me, other, _), (at, line) in latest_feeling.items():
+        if line not in said.get((me, other), ()):
+            entries.setdefault(me, []).append((False, at, line))
     out: dict[str, list[str]] = {}
     for me, items in entries.items():
-        ordered = [line for _, line in sorted(items, key=lambda x: x[0])]
-        deduped = list(reversed(list(dict.fromkeys(reversed(ordered)))))
-        out[me] = deduped[-6:]
+        last: dict[str, tuple[bool, tuple[float, int, int, int]]] = {}
+        for lasting, at, line in sorted(items, key=lambda x: x[1]):
+            last[line] = (lasting or last.get(line, (False,))[0], at)
+        chosen = sorted(last, key=lambda x: last[x])[-RELATIONS_SO_FAR:]  # who they are first, then the latest
+        out[me] = sorted(chosen, key=lambda x: last[x][1])
     return out
 
 
@@ -931,7 +940,7 @@ def apply_scene_analysis(conn: sqlite3.Connection, book_id: str, scene: sqlite3.
                 continue
             aliases = _aliases(nc, name)
             proposed_zh = nc.proposed_name_zh.strip()[:MAX_NAME_LEN] or None
-            # described first and named in the same scene (「長い銀髪の美しい女性」 … 「エレナ」, 『英雄』――レイド): the
+            # described first and named in the same scene (「長い銀髪の美しい女性」 … 「エレナ」, 『英雄』――ガルド): the
             # model marks the words it was introduced by as a description or a title and the name among the aliases;
             # the person is known by the name, the description stays an alias
             kinds = {source_form(k.ja): k.kind for k in nc.alias_kinds}
@@ -1034,7 +1043,7 @@ def apply_scene_analysis(conn: sqlite3.Connection, book_id: str, scene: sqlite3.
             shared = existing_alias.get(form, who) != who or bool(holders(form, str(who)))
             first = next(t for t in texts if t.id in ev)
             if of.kind == "name" and not shared and row["name_kind"] in NOT_A_NAME and not taken(form, str(who)):
-                # the person's name for a card known so far by a title or a description (『英雄』 then レイド・フリーデン):
+                # the person's name for a card known so far by a title or a description (『英雄』 then ガルド・ヴェルナー):
                 # the card is the name's from here, as when a name is revealed (the title stays an alias, the name is
                 # not shown before this scene)
                 gl = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=?",

@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from ..epub.units import PH_RE, InlineSpec, match_text, validate_placeholders
@@ -28,6 +29,11 @@ _KATA_LETTER_NO_TSU = "\u30a1-\u30c2\u30c4-\u30fa\u30fd-\u30ff\u31f0-\u31ff\uff6
 _KATA_LONG = "\u30fc\uff70"
 _KATA_LETTER_RE = re.compile(f"[{_KATA_LETTER}]")
 _KATA_END_RE = re.compile(f"[{_KATA_LETTER}{_KATA_LONG}]")
+# a name called out draws its last vowel (「カイルゥゥゥッ！」「アリスゥ～」): the letters each vowel is drawn with. One small
+# vowel alone is not a call (「マリィ」 is a name of its own)
+_KATA_VOWELS = {v: rows for v, rows in (("ァア", "アカガサザタダナハバパマヤャラワヮヵ"), ("ィイ", "イキギシジチヂニヒビピミリヰ"),
+                                        ("ゥウ", "ウクグスズツヅヌフブプムユュルヴ"), ("ェエ", "エケゲセゼテデネヘベペメレヱヶ"),
+                                        ("ォオ", "オコゴソゾトドノホボポモヨョロヲ"))}
 SMALL_KANA_RE = re.compile("[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]")
 RUBY_LEAK_RE = re.compile(r"《[぀-ヿ]+》")
 NUM_RE = re.compile(r"\d+")
@@ -40,6 +46,33 @@ NON_TW_GLYPHS = set(
 JA_TO_TW = dict(zip("竜気剣戦様図読続関鉄声楽薬処帰険験駅壊黒覚歳歩変実単広売拠払隠懐権",
                     "龍氣劍戰樣圖讀續關鐵聲樂藥處歸險驗驛壞黑覺歲步變實單廣賣據拂隱懷權", strict=True))
 ALWAYS_CHINESE = set(JA_TO_TW)
+
+
+@lru_cache(maxsize=1)
+def non_tw_glyphs() -> frozenset[str]:
+    """The program's own list, and every character that is only a Simplified form: in the mainland's standard set
+    (GB 2312), not in Taiwan's (Big5), and OpenCC writes it another way in Traditional (撸 → 擼, 况 → 況). 坂, 咔, 噼 have
+    no other form and are left alone, and so is 祢, which Taiwan writes to a god. Without OpenCC: the list only."""
+    try:
+        import opencc
+    except ImportError:
+        return frozenset(NON_TW_GLYPHS)
+    trad = opencc.OpenCC("s2t")
+    found = set(NON_TW_GLYPHS) | {"着"}  # (OpenCC keeps 着 as Traditional; Taiwan writes 著)
+    for hi in range(0xB0, 0xF8):
+        for lo in range(0xA1, 0xFF):
+            try:
+                ch = bytes((hi, lo)).decode("gb2312")
+            except UnicodeDecodeError:
+                continue
+            try:
+                ch.encode("big5")
+            except UnicodeEncodeError:
+                if trad.convert(ch) != ch:
+                    found.add(ch)
+    return frozenset(found - {"祢"})
+
+
 PLAIN_KINDS = {"head_title", "ncx", "opf_title"}
 # Chinese slurs / strongly derogatory words that a literal rendering can produce by accident
 # (黒鬼 "black ogre" → 黑鬼, a racial slur in Chinese). Flagged for human review, never auto-fixed.
@@ -80,12 +113,15 @@ def term_in_text(term: str, text: str) -> bool:
     Middle dots (「・」) separate words (「クリス・ヴァイス」 matches 「クリス」), and a trailing prolonged mark
     or small tsu not followed by katakana (「クリスー！」「クリスッ！」「クリスーッ！」) still counts as the
     name; a prolonged mark before the term or continuing into more katakana (「スタークリス」「アリーナス」
-    「キッド」「クリスッス」) belongs to the longer word.
+    「キッド」「クリスッス」) belongs to the longer word. So does a last vowel drawn out (「カイルゥゥゥッ！」「アリスゥ～」).
     """
     if not term or term not in text:
         return False
     left = f"(?<![{_KATA_LETTER}{_KATA_LONG}])" if _KATA_LETTER_RE.fullmatch(term[0]) else ""
-    right = (f"(?![{_KATA_LETTER_NO_TSU}]|[{_KATA_LONG}{_KATA_SMALL_TSU}]+[{_KATA_LETTER_NO_TSU}])"
+    last = term.rstrip(_KATA_LONG)[-1:]
+    drawn = next((f"(?:[{v}]{{2,}}|{v[0]}(?=[{_KATA_LONG}{_KATA_SMALL_TSU}～〜]))?" for v, row in _KATA_VOWELS.items()
+                  if last and last in v + row), "")
+    right = (f"{drawn}(?![{_KATA_LETTER_NO_TSU}]|[{_KATA_LONG}{_KATA_SMALL_TSU}]+[{_KATA_LETTER_NO_TSU}])"
              if _KATA_END_RE.fullmatch(term[-1]) else "")
     if not left and not right:
         return True
@@ -158,12 +194,13 @@ def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: 
     # is a slip shown for proofreading to judge with the source (low); unpaired quotes may drop a line (medium). A pair
     # added or missing may be right or wrong by what it marks — 「阿爾汀」 for the source's アルテインという is fine,
     # quotes put around narration or an unquoted thought are not: the model decides with the text around (confirm)
-    pairs = (("「", "」"), ("『", "』"), ("《", "》"), ("〈", "〉"))
-    src_q = sum(source_text.count(o) for o, _ in pairs[:2])
-    out_q = sum(text.count(o) for o, _ in pairs)
-    balanced = all(text.count(o) == text.count(c) for o, c in pairs)
-    for o, c in pairs[:2]:
-        so, sc, to, tc = source_text.count(o), source_text.count(c), text.count(o), text.count(c)
+    pairs = (("「", "」"), ("『", "』"), ("〝", "〞"), ("《", "》"), ("〈", "〉"))
+    src_text, out_text = source_text.replace("〟", "〞"), text.replace("〟", "〞")  # one pair, closed in two ways (ADR-127)
+    src_q = sum(src_text.count(o) for o, _ in pairs[:3])
+    out_q = sum(out_text.count(o) for o, _ in pairs)
+    balanced = all(out_text.count(o) == out_text.count(c) for o, c in pairs)
+    for o, c in pairs[:3]:
+        so, sc, to, tc = src_text.count(o), src_text.count(c), out_text.count(o), out_text.count(c)
         if (so, sc) != (to, tc):
             sev = "medium" if not balanced else "low" if out_q == src_q else "high"
             what = "" if sev != "high" else " (a pair added)" if out_q > src_q else " (a pair missing)"
@@ -191,7 +228,7 @@ def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: 
     if canto:
         add("cantonese", "error", f"Cantonese wording {'、'.join(canto)}: use natural Taiwan Mandarin (render dialects "
                                   f"such as Kansai-ben through tone and word choice, not Cantonese)")
-    bad = sorted({ch for ch in vis if ch in NON_TW_GLYPHS})
+    bad = sorted({ch for ch in vis if ch in non_tw_glyphs()})
     # not copied from the source: the output slid into Simplified; a Japanese form with a Chinese one (竜→龍, 剣→劍)
     # is wrong even when the source has it — only 円/桜-like forms that a name or currency may keep are excused
     drift = [ch for ch in bad if ch not in vis_src or ch in ALWAYS_CHINESE]

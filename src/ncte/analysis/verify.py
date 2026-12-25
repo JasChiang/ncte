@@ -1,8 +1,8 @@
 """A second look at the read pass's disputed judgments, before naming and translation (ADR-033).
 
 Only what the first pass left in doubt is asked again, with the surrounding text: lines the model was unsure of
-(it named candidates but no speaker, its evidence for a stated speaker did not check, or it read another speaker for
-the rest of a speech), genders known only by inference, and characters merged when a name was
+(it named candidates but no speaker, its evidence for a stated speaker did not check, it read another speaker for
+the rest of a speech, or its reason names someone else than the person it chose, ADR-127), genders known only by inference, and characters merged when a name was
 revealed, and actions the reading inferred and gave to someone absent from the scene (a quoted line: who said it).
 The answers never become facts: a speaker stays ``inferred``; a doubtful inferred gender is dropped (the
 translation then uses 你); a merge judged "different" stops counting the merged description as this character
@@ -22,6 +22,9 @@ from ..llm.schemas import VerifyOutput
 from ..memory import repository as repo
 from ..memory.db import utcnow
 from ..memory.visibility import shared_names, tell_apart
+from ..series import SERIES_SCOPE, volumes
+from .speaker import TO_LOOK_AT
+from .speaker_codes import contradicted, said_to
 
 CONTEXT_UNITS = 4  # paragraphs before and after a disputed line
 AROUND_CHARS = 200  # a paragraph around it: its opening
@@ -32,12 +35,13 @@ MAX_ACTION_ITEMS = 40  # default for ``context.verify_action_items``
 ACTION_CHARS = 8000  # an action's passage: from a little before it to the end of its scene, at most this much
 MAX_ADDRESS_ITEMS = 300  # forms found by the program's string match (ADR-037)
 ADDRESS_LINES = 2  # lines shown per form
+# paragraphs a question shows: also those with nothing to translate, a wordless line (「…………」) being a turn of the talk
+# and sometimes the very line that is asked about
+SHOWN = "(translatable=1 OR kind='text')"
 
 
 def _names(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
     from ..memory.visibility import first_seen
-    from ..series import SERIES_SCOPE
-
     rows = {r["id"]: r for r in conn.execute(f"SELECT * FROM characters WHERE {SERIES_SCOPE}", (book_id,))}
     names = {cid: r["canonical_name"] + (f"（{r['display_name_zh']}）" if r["display_name_zh"] else "")
              + (f"〔{w or repo.OTHER_PERSON}〕" if (w := repo.period_of(r)) is not None else "")  # another time (ADR-103)
@@ -52,7 +56,7 @@ def _window(conn: sqlite3.Connection, book_id: str, ordinal: int, full: set[int]
     """The paragraphs around ``ordinal``: the marked one (▶) and those in ``full`` (where cited evidence is) whole, the
     others by their opening — a clue late in a long paragraph is not cut off where the question is decided."""
     whole = {ordinal} | (full or set())
-    rows = conn.execute("SELECT ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 AND ordinal BETWEEN ? "
+    rows = conn.execute(f"SELECT ordinal, plain_text FROM units WHERE book_id=? AND {SHOWN} AND ordinal BETWEEN ? "
                         "AND ? ORDER BY ordinal", (book_id, ordinal - CONTEXT_UNITS, ordinal + CONTEXT_UNITS)).fetchall()
     return [("▶ " if r["ordinal"] == ordinal else "")
             + match_text(r["plain_text"])[:FULL_CHARS if r["ordinal"] in whole else AROUND_CHARS] for r in rows]
@@ -92,15 +96,18 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     ADR-104): a line's item carries the reading's picture of the scene at it; off, the requests are as without it."""
     names = _names(conn, book_id)
     items: list[dict[str, Any]] = []
+    otherwise = contradicted(conn, book_id)  # the reason names someone else than the person chosen (ADR-127)
     for u in conn.execute(
             "SELECT ut.*, un.ordinal FROM utterances ut JOIN units un ON un.id=ut.unit_id WHERE ut.book_id=? AND "
-            "ut.status IN ('inferred','unknown') AND ut.notes_json LIKE '%(to look at)%' AND ut.resolution_source!='verify' "
-            "ORDER BY un.ordinal", (book_id,)):  # answered by an earlier second look: not asked again (a re-read resets it)
+            "ut.status IN ('inferred','unknown') AND ut.resolution_source!='verify' "
+            "ORDER BY un.ordinal", (book_id,)).fetchall():  # answered by an earlier second look: not asked again (a re-read resets it)
+        if TO_LOOK_AT not in u["notes_json"] and u["id"] not in otherwise:
+            continue
         # the reading's candidates, and anyone the scene has (who speaks or is present there): the second look may find
         # the speaker the reading did not list (ADR-103 real run)
         cands = sorted(({h["candidate_character_id"] for h in conn.execute(
             "SELECT candidate_character_id FROM speaker_hypotheses WHERE utterance_id=?", (u["id"],))}
-            | _scene_people(conn, book_id, u["scene_id"])) & names.keys())
+            | _scene_people(conn, book_id, u["scene_id"]) | otherwise.get(u["id"], set())) & names.keys())
         evidence = _speaker_evidence(conn, book_id, u["id"])
         near = {o for o in evidence if abs(o - u["ordinal"]) <= CONTEXT_UNITS}
         item = {"ref": f"q:{u['id']}", "kind": "speaker", "quote": match_text(u["quote_text"])[:120],
@@ -113,9 +120,9 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
         if situation and (at := _situation(conn, book_id, u["scene_id"], u["unit_id"])):
             item["situation"] = at  # how the reading pictured the scene at the line (ADR-104)
         items.append(item)
-    for g in conn.execute("SELECT g.* FROM character_gender g JOIN characters c ON c.id=g.character_id WHERE "
-                          "c.book_id=? AND g.certainty='inferred' AND g.origin='llm' AND g.gender IN ('female','male')",
-                          (book_id,)):
+    # read in this volume (its evidence is here), of someone who came back from an earlier one too (ADR-121)
+    for g in conn.execute("SELECT * FROM character_gender WHERE book_id=? AND certainty='inferred' AND origin='llm' AND "
+                          "gender IN ('female','male')", (book_id,)):
         c = conn.execute("SELECT * FROM characters WHERE id=?", (g["character_id"],)).fetchone()
         forms = [c["canonical_name"], *json.loads(c["aliases_json"] or "[]")]
         hits = [r for r in conn.execute("SELECT ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 "
@@ -129,9 +136,10 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     for link in conn.execute("SELECT * FROM entity_links WHERE book_id=? AND origin='scene_analysis' AND "
                              "status='accepted' AND form_type='official'", (book_id,)):
         # the card the reveal named: the one a name finds, else one of another time named so (never a card known
-        # only by other cards' words)
-        c = conn.execute("SELECT * FROM characters WHERE book_id=? AND canonical_name=? AND (label='' OR period IS NOT "
-                         "NULL) ORDER BY period IS NOT NULL LIMIT 1", (book_id, link["target_term"])).fetchone()
+        # only by other cards' words); a card of an earlier volume named here is that volume's card (ADR-121)
+        c = conn.execute(f"SELECT * FROM characters WHERE {SERIES_SCOPE} AND canonical_name=? AND (label='' OR period IS "
+                         "NOT NULL) ORDER BY period IS NOT NULL, book_id!=? LIMIT 1",
+                         (book_id, link["target_term"], book_id)).fetchone()
         if c is None:
             continue
         # the new name and its own aliases were linked at the reveal; the rest came from the merged description
@@ -179,6 +187,27 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     return items
 
 
+def listener_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
+    """After the second look: the lines said to someone who turned out to be the wrong code in their scene (ADR-127):
+    to whom are they said? Asked once (a line's answer is kept with what it was asked with)."""
+    names = _names(conn, book_id)
+    answered = {r[0]: r[1] for r in conn.execute("SELECT ref, fingerprint FROM verify_answers WHERE book_id=? AND ref LIKE "
+                                                 "'l:%'", (book_id,))}
+    items = []
+    for u, found in said_to(conn, book_id):
+        to = json.loads(u["addressee_ids_json"] or "[]")
+        cands = sorted((_scene_people(conn, book_id, u["scene_id"]) | found | set(to)) & names.keys()
+                       - {u["speaker_id_nullable"]})
+        item = {"ref": f"l:{u['id']}", "kind": "listener", "quote": match_text(u["quote_text"])[:120],
+                "speaker": names.get(u["speaker_id_nullable"], "unknown"), "context": _window(conn, book_id, u["ordinal"]),
+                "candidates": {c: names[c] for c in cands}, "first_answer": [names[x] for x in to if x in names],
+                "_ordinal": u["ordinal"]}
+        item["_fp"] = item["_fp_all"] = fingerprint(item)
+        if answered.get(item["ref"]) != item["_fp"]:
+            items.append(item)
+    return items
+
+
 def answer_valid(item: dict[str, Any], answer: str) -> bool:
     """An answer that can be applied (or a plain "unknown"): only these count as answered; an id not among the
     candidates or a value the kind does not take is asked again next time."""
@@ -196,7 +225,7 @@ def answer_valid(item: dict[str, Any], answer: str) -> bool:
         return answer in ("first", "third", "unclear")
     if kind == "question":
         return bool(answer)
-    if kind in ("group", "action"):
+    if kind in ("group", "action", "listener"):
         if kind == "group" and answer.startswith("same:"):
             return answer[5:] in cands
         return all(x.strip() in cands for x in answer.split(","))
@@ -221,8 +250,6 @@ def identity_items(conn: sqlite3.Connection, book_id: str, names: dict[str, str]
     name or only a description is the model's call (the glossary keeps 「村長」「跟班」 as character names too), so every
     card with lines or relations is asked: groups first, then the cards known by the fewest name forms and lines
     (ADR-046)."""
-    from ..series import SERIES_SCOPE
-
     rows = conn.execute(
         "SELECT c.*, (SELECT COUNT(*) FROM utterances u WHERE u.speaker_id_nullable=c.id) n, "
         "(SELECT COUNT(*) FROM relation_notes r WHERE r.a_id=c.id OR r.b_id=c.id) "
@@ -289,8 +316,6 @@ def _linked_at(conn: sqlite3.Connection, c: sqlite3.Row, others: list[sqlite3.Ro
                codes: dict[str, str]) -> list[dict[str, str]]:
     """The paragraphs where the reading linked this card's name to a candidate's (a link of two cards' names is asked,
     not merged; ADR-108): what the link rested on, around it."""
-    from ..series import SERIES_SCOPE
-
     names = [o["canonical_name"] for o in others]
     if not names:
         return []
@@ -316,7 +341,7 @@ def _coded(conn: sqlite3.Connection, book_id: str, ordinals: list[int], mark: in
     """These paragraphs, each with a code (``codes``: code → unit id, shared by the whole item); the marked one whole,
     the others by their opening."""
     out: list[dict[str, str]] = []
-    for r in conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND translatable=1 AND "
+    for r in conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND {SHOWN} AND "
                           f"ordinal IN ({','.join('?' * len(ordinals))}) ORDER BY ordinal", (book_id, *ordinals)):
         code = next((k for k, v in codes.items() if v == r["id"]), None) or f"s{len(codes) + 1}"
         codes[code] = r["id"]
@@ -461,7 +486,7 @@ def action_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]
         present |= {(state.get("narration") or {}).get("narrator")}
         present |= {r[0] for r in conn.execute("SELECT DISTINCT speaker_id_nullable FROM utterances WHERE book_id=? AND "
                                                "scene_id=? AND speaker_id_nullable IS NOT NULL", (book_id, sc["id"]))}
-        rows = conn.execute("SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND scene_id=? AND translatable=1 "
+        rows = conn.execute(f"SELECT id, ordinal, plain_text FROM units WHERE book_id=? AND scene_id=? AND {SHOWN} "
                             "ORDER BY ordinal", (book_id, sc["id"])).fetchall()
         at = {r["id"]: k for k, r in enumerate(rows)}
         names: dict[str, str] | None = None
@@ -494,9 +519,16 @@ def narrator_items(conn: sqlite3.Connection, book_id: str, names: dict[str, str]
     """Each unnamed first-person narrator card, with what reading gathered about them, against the named characters:
     is the narrator one of them (named later, or never tied while reading)? (ADR-045)"""
     out = []
-    named = [r for r in conn.execute(
-        "SELECT c.id, COUNT(u.id) n FROM characters c LEFT JOIN utterances u ON u.speaker_id_nullable=c.id WHERE "
-        "c.book_id=? AND c.is_narrator=0 GROUP BY c.id ORDER BY n DESC LIMIT 15", (book_id,))]
+    # an earlier volume's people too: its narrator first (a series is often told by the same person), then who speaks
+    # most in this volume (ADR-121)
+    vols = volumes(conn)
+    here = vols.get(book_id, 1.0)
+    named = sorted((r for r in conn.execute(
+        "SELECT c.id, c.book_id, c.is_narrator, COUNT(u.id) n, COALESCE(SUM(u.book_id=?), 0) lines FROM characters c "
+        f"LEFT JOIN utterances u ON u.speaker_id_nullable=c.id WHERE c.{SERIES_SCOPE} AND c.canonical_name NOT LIKE "
+        "'（敘述者%' GROUP BY c.id", (book_id, book_id))
+        if (vols.get(r["book_id"], 1.0) < here or (r["book_id"] == book_id and not r["is_narrator"]))),
+        key=lambda r: (not r["is_narrator"], -r["lines"], -r["n"]))[:15]
     for c in conn.execute("SELECT * FROM characters WHERE book_id=? AND is_narrator=1 AND canonical_name LIKE '（敘述者%'",
                           (book_id,)):
         facts = [f"{f['predicate']} {f['object']}" for f in conn.execute(
@@ -589,6 +621,14 @@ def apply(conn: sqlite3.Connection, book_id: str, items: list[dict[str, Any]], p
                 stats["ignored"] += 1
                 continue
             _set_speaker(conn, key, new_id, status, note, stats, changed)
+        elif kind == "l":  # to whom a line is said, where its scene had someone by the wrong code (ADR-127)
+            to = [alive(x.strip()) for x in answer.split(",")] if answer != "unknown" and answer_valid(item, answer) else []
+            if not to or any(x is None for x in to):
+                stats["ignored"] += 1
+                continue
+            conn.execute("UPDATE utterances SET addressee_ids_json=?, addressee_status='inferred', updated_at=? WHERE id=? "
+                         "AND status!='human_verified'", (json.dumps(list(dict.fromkeys(to))), utcnow(), key))
+            stats["listeners_checked"] = stats.get("listeners_checked", 0) + 1
         elif kind == "g":
             if answer == item["first_answer"]:
                 stats["genders_kept"] += 1

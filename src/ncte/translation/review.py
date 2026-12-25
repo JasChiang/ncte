@@ -223,8 +223,9 @@ def _speakers(conn: sqlite3.Connection, unit_id: str) -> list[str]:
 
 
 def _addressees(conn: sqlite3.Connection, unit_id: str) -> list[dict[str, str]]:
-    """Who the unit's lines are said to, with their gender, both as known at the unit (an inference marked so)."""
-    from ..memory.repository import character_basics
+    """Who the unit's lines are said to, with their gender, both as known at the unit (an inference marked so; one the
+    book bears out further on comes with the words it was first read from instead, ADR-125)."""
+    from ..memory.repository import character_basics, gender_hint, gender_stated
     from ..memory.visibility import visible_names
     from ..series import pos
 
@@ -239,8 +240,11 @@ def _addressees(conn: sqlite3.Connection, unit_id: str) -> list[dict[str, str]]:
             if x not in names:
                 continue
             item = {"name": names[x] + ("" if r["ts"] == "explicit" else "（推測）")}
-            if g := character_basics(conn, x, pos(conn, unit["book_id"], unit["ordinal"])).get("gender"):
-                item["gender"] = g
+            hz = pos(conn, unit["book_id"], unit["ordinal"])
+            if g := character_basics(conn, x, hz).get("gender"):
+                hint = gender_hint(conn, x, hz)
+                item["gender"] = g if hint is None else \
+                    f"{gender_stated(conn, x, hz)} (first told by 「{hint[:80]}」, stated later in the book)"
             if item not in out:
                 out.append(item)
     return out

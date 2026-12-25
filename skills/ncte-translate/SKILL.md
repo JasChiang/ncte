@@ -9,7 +9,7 @@ NCTE does the bookkeeping a careful translator does — reads the whole book fir
 genders, relations, names), fixes renderings, translates scene by scene with that memory, then proofreads against
 the source and checks every fix. Install it once from its checkout: `pip install -e '.[agent]'`.
 
-## Antigravity (`agy`) via MCP + Skill (policy-compliant, no raw-model proxy)
+## Antigravity (`agy`) via MCP + Skill (no raw-model proxy)
 
 Register NCTE as an MCP server in Antigravity once (point to the venv's `ncte` binary):
 

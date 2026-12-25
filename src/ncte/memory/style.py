@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +26,15 @@ HONORIFICS_ZH = {
 }
 
 
+class VolumeStyle(BaseModel):
+    """What one volume's house style step gave the series (ADR-121): read again, only this is replaced."""
+    model_config = ConfigDict(extra="forbid")
+
+    rules: list[str] = Field(default_factory=list)
+    voices: dict[str, str] = Field(default_factory=dict)
+    dropped: list[str] = Field(default_factory=list)  # other volumes' rules its own now say, or contradict
+
+
 class SeriesStyle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -34,9 +44,10 @@ class SeriesStyle(BaseModel):
     voices: dict[str, str] = Field(default_factory=dict)  # character name → how they should sound
     notes: Literal["off", "inline"] = "inline"  # ADR-025: translator's notes in parentheses (on unless turned off)
     auto: bool = False  # ADR-053: chosen by the model after reading (a person's change makes it theirs)
+    volumes: dict[str, VolumeStyle] = Field(default_factory=dict)  # book id → what that volume set (the model's only)
 
     def is_default(self) -> bool:
-        return self.model_copy(update={"auto": False, "honorifics_reason": ""}) == SeriesStyle()
+        return self.model_copy(update={"auto": False, "honorifics_reason": "", "volumes": {}}) == SeriesStyle()
 
 
 def _series_id(conn: sqlite3.Connection, book_id: str) -> str | None:
@@ -64,13 +75,33 @@ def save_style(conn: sqlite3.Connection, book_id: str, style: SeriesStyle) -> No
                      (sid, (title[0] if title else None) or sid, sid, utcnow(), blob))
 
 
-def style_payload(style: SeriesStyle, text: str, names: list[str] = ()) -> dict[str, Any] | None:  # type: ignore[assignment]
+def rename_voice(conn: sqlite3.Connection, book_id: str, old: str, new: str) -> None:
+    """The card ``old`` is called ``new`` now (its name was learned, or it became one with another card): its way of
+    speaking goes with it. One already kept under the new name stays, with the other after it."""
+    style = load_style(conn, book_id)
+
+    def moved(voices: dict[str, str]) -> dict[str, str]:
+        if old not in voices:
+            return voices
+        both = dict.fromkeys(v for v in (voices.get(new), voices[old]) if v)
+        return {**{k: v for k, v in voices.items() if k != old}, new: "；".join(both)}
+
+    after = style.model_copy(update={"voices": moved(style.voices), "volumes": {
+        b: v.model_copy(update={"voices": moved(v.voices)}) for b, v in style.volumes.items()}})
+    if after != style:
+        save_style(conn, book_id, after)
+
+
+def style_payload(style: SeriesStyle, text: str, names: Mapping[str, str] | None = None) -> dict[str, Any] | None:
     """The ``style`` block of a translation request: the honorific policy, every house rule and the voice notes
-    of characters named in ``text`` or present in the scene (``names``), and whether notes are allowed. None when
-    nothing differs from the defaults and notes are off."""
+    of characters named in ``text`` or present in the scene, and whether notes are allowed. ``names``: the people
+    present, the name each is known by there → the card's name (the one a voice note is kept under): a note goes out
+    under the name known there, never under one revealed later. None when nothing differs from the defaults and notes
+    are off."""
     t = match_text(text)
     out: dict[str, Any] = {}
-    custom = style.model_copy(update={"notes": SeriesStyle().notes, "auto": False, "honorifics_reason": ""}) != SeriesStyle()
+    custom = style.model_copy(update={"notes": SeriesStyle().notes, "auto": False, "honorifics_reason": "",
+                                      "volumes": {}}) != SeriesStyle()
     if custom:
         out["honorifics"] = HONORIFICS_ZH[style.honorifics]
     if style.rules:
@@ -78,7 +109,8 @@ def style_payload(style: SeriesStyle, text: str, names: list[str] = ()) -> dict[
     if style.notes == "inline":
         out["notes"] = ("允許譯註：原文的雙關、文字遊戲或文化指涉在譯文中無法傳達、讀者會看不懂時，"
                         "可在 translator_note 寫一句簡短說明（不寫劇情、不劇透）；能用譯文本身表達的就不要加註。")
-    voices = {k: v for k, v in style.voices.items() if k in t or k in names}
+    voices = {k: v for k, v in style.voices.items() if k in t}
+    voices.update({shown: style.voices[card] for shown, card in (names or {}).items() if card in style.voices})
     if voices:
         out["voices"] = voices
     return out or None

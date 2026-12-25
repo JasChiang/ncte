@@ -23,6 +23,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from ..analysis import shared_words, speaker_codes
 from ..analysis.memory_update import apply_memory_update, build_memory_payload
 from ..analysis.naming import apply_naming, auto_settle, build_naming_payload, model_view, pending
 from ..analysis.scene import apply_scene_analysis, build_analysis_payload, forget_scene_cards, get_scene
@@ -717,6 +718,31 @@ class ContextOrchestrator(Orchestrator):
         if only is not None:
             items = [i for i in items if i["ref"] in set(only)]  # one answered since, or changed, is gone
         stats: dict[str, int] = {**saved, "items": len(items)} if only is None else {**saved, "unasked": 0}
+        unasked: list[str] = []
+        refused = self._look_again(items, stats, unasked)
+        if refused is None:
+            return
+        with self.lock:  # said to someone the look found to be another person (ADR-127): asked once that is known
+            listeners = verify.listener_items(self.conn, self.book.id)
+        late: list[str] = []
+        if listeners:
+            stats["listeners"] = stats.get("listeners", 0) + len(listeners)
+            also = self._look_again(listeners, stats, late)
+            if also is None:
+                return
+            refused += also
+        with self.lock, Transaction(self.conn):
+            speaker_codes.follow(self.conn, self.book.id)
+        left = [*unasked, *late]
+        self._end_step("verify", stats, left, record_job,
+                       answered=None if only is None else len(items) + len(listeners) - len(left) - refused)
+        self.log(f"second look: {stats}")
+
+    def _look_again(self, items: list[dict[str, Any]], stats: dict[str, int], unasked: list[str]) -> int | None:
+        """The second look's questions asked and their answers applied, counted in ``stats``; what was not asked goes to
+        ``unasked``. Returns how many the content filter refused; None when stopped (nothing applied)."""
+        from ..analysis import verify
+
         prompt = load_prompt("verify")
         chunks = [items[i:i + VERIFY_BATCH] for i in range(0, len(items), VERIFY_BATCH)]
         payloads = [{"task": "verify", "items": [{k: v for k, v in it.items() if not k.startswith("_")} for it in chunk]}
@@ -725,8 +751,7 @@ class ContextOrchestrator(Orchestrator):
         # nothing: the resumed run collects the same items and reuses the answers it has)
         answers, cut = self._ask_groups("verify", prompt, payloads, "items", "second look")
         if cut and self._paused("second look"):
-            return
-        unasked: list[str] = []
+            return None
         refused = 0
         went: dict[str, str] = {}
         for chunk, got in zip(chunks, answers, strict=True):
@@ -748,9 +773,7 @@ class ContextOrchestrator(Orchestrator):
                 for k, v in verify.apply(self.conn, self.book.id, chunk, parsed, self._finding, unapplied=unasked,
                                          went=went).items():
                     stats[k] = stats.get(k, 0) + v
-        self._end_step("verify", stats, unasked, record_job,
-                       answered=None if only is None else len(items) - len(unasked) - refused)
-        self.log(f"second look: {stats}")
+        return refused
 
     def gender_gaps_pass(self, *, record_job: bool = True) -> dict[str, int]:
         """After the second look: characters who matter and still have no gender, asked with sentences spread over
@@ -1337,6 +1360,9 @@ class ContextOrchestrator(Orchestrator):
             self._proofread_stage = CROSS_PROOFREAD if cross and k == len(passes) else "proofread"
             with self.lock:
                 parts, befores, afters = self._gap_stretches(proofread, gaps, story)
+            if self._chinese_first() and self._read_chinese(parts, befores, afters):
+                stopped = True  # nothing of this pass asked yet: its paragraphs stay listed
+                continue
             came: set[str] = set()
             following = {id(part): a for part, a in zip(parts, afters, strict=True)}
 
@@ -1384,7 +1410,7 @@ class ContextOrchestrator(Orchestrator):
         """The paragraphs without a verdict as stretches: ones next to each other go together (up to the stretch
         size), each stretch with the paragraphs just before and just after it in the same chapter to read (not
         checked; as many as a stretch gets before it)."""
-        size = self.cfg.context.proofread_chunk_units
+        size = self._stretch_units()
         parts: list[list[dict[str, Any]]] = []
         befores: list[list[dict[str, Any]]] = []
         for x in [x for part in proofread.chunks(self.conn, self.book.id, gaps, size=1 << 30, story=story)
@@ -1400,6 +1426,44 @@ class ContextOrchestrator(Orchestrator):
                    if a["_href"] == part[-1]["_href"]] for part in parts]
         return parts, befores, afters
 
+    def _chinese_first(self) -> bool:
+        """Whether this pass reads the Chinese on its own first (ADR-124); a pass on another company's model only where
+        that model was measured (ADR-126)."""
+        from ..config import CROSS_PROOFREAD, cross_compares, proofread_chinese_first
+
+        if getattr(self, "_proofread_stage", "") == CROSS_PROOFREAD:
+            return cross_compares(self.cfg)
+        return proofread_chinese_first(self.cfg)
+
+    def _stretch_units(self) -> int:
+        c = self.cfg.context
+        return c.proofread_compare_units if self._chinese_first() else c.proofread_chunk_units
+
+    def _read_chinese(self, parts: list[list[dict[str, Any]]], befores: list[list[dict[str, Any]]],
+                      afters: list[list[dict[str, Any]]]) -> bool:
+        """ADR-124: every stretch's Chinese read by a request that sees nothing else, before any of them is compared
+        with its source; each paragraph gets what was read (``zh_reading``). A stretch whose reading failed goes to
+        the usual proofreading, so it is still checked. A resumed run takes the readings it has. True when stopped."""
+        from ..analysis import proofread
+
+        with self.lock:
+            asks = [proofread.chinese_payload(part, before, after, proofread.cast(self.conn, self.book.id, part))
+                    for part, before, after in zip(parts, befores, afters, strict=True)]
+        got, stopped = self._ask_groups("chinese_read", load_prompt("chinese_read"), asks, "paragraphs",
+                                        "proofreading (the Chinese on its own)")
+        if stopped:
+            return True
+        n = 0
+        for part, r in zip(parts, got, strict=True):
+            read = {p.unit_id: p for p in r[0].paragraphs} if r is not None and r[0] is not None else {}
+            for p in part:
+                if (x := read.get(p["unit_id"])) is not None:
+                    p["zh_reading"] = x.model_dump(exclude={"unit_id"})
+                    n += 1
+        total = sum(map(len, parts))
+        self.log(f"proofreading: the Chinese of {n} of {total} paragraphs read on its own; now against the source")
+        return False
+
     def _proofread_once(self, saved: dict[str, Any], prompt: Any, record_job: bool,
                         mark: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """One pass over the book (or the chosen paragraphs), from where ``saved`` says a stopped attempt got to.
@@ -1413,36 +1477,51 @@ class ContextOrchestrator(Orchestrator):
         wanted = set(self.opts.unit_ids) if self.opts.unit_ids else None
         with self.lock:
             story = self._story_files()
-            parts = proofread.chunks(self.conn, self.book.id, wanted, size=self.cfg.context.proofread_chunk_units,
+            n_before, n_after = proofread.CHINESE_FIRST_AROUND if self._chinese_first() else (proofread.BEFORE_UNITS, 0)
+            parts = proofread.chunks(self.conn, self.book.id, wanted, size=self._stretch_units(),
                                      after=after, story=story, since=saved.get("since_translation_id"))
-            prev = proofread.tail(self.conn, self.book.id, after, wanted, story=story) if after is not None else []
+            prev = proofread.tail(self.conn, self.book.id, after, wanted, n=n_before, story=story) \
+                if after is not None else []
         stats = {**new_stats(checked=0, blocked=0, failed=0), **saved}
-        befores = []
-        for part in parts:
-            # the end of the stretch before, in the same chapter: read for who is talking and about what, not checked
-            befores.append([p for p in prev[-proofread.BEFORE_UNITS:] if p["_href"] == part[0]["_href"]])
-            prev = part
+        # the paragraphs before, in the same chapter: read for who is talking and about what, not checked
+        befores, afters = proofread.around(parts, prev, n_before, n_after)
+        if self._chinese_first():
+            todo = [k for k, p in enumerate(parts) if not {x["unit_id"] for x in p} <= set(beyond)]
+            if self._read_chinese([parts[k] for k in todo], [befores[k] for k in todo], [afters[k] for k in todo]):
+                return stats, True
+        following = {id(part): a for part, a in zip(parts, afters, strict=True)}
         stopped = self._stretches("proofread", "proofreading", parts, befores,
-                                  lambda part, before, counts: self._proofread_part(part, before, prompt, counts),
+                                  lambda part, before, counts: self._proofread_part(part, before, prompt, counts,
+                                                                                    following[id(part)]),
                                   stats, after, beyond, record_job, lambda: new_stats(checked=0, blocked=0, failed=0),
                                   mark=mark)
         return stats, stopped
 
-    def _verdicts_asked_again(self, parsed: Any, valid: set[str], visible: list[dict[str, Any]],
-                              cast: Any, extra: dict[str, Any], stage: str, prompt: Any) -> Any:
+    def _ask_proofread(self, stage: str, prompt: Any, payload: dict[str, Any], blocked: list[str]) -> Any:
+        """One stretch's request, in halves when refused. An answer given beside the Chinese reading (ADR-124) says
+        where the two do not meet: that is its verdict on the paragraph."""
+        from ..llm.schemas import ParagraphCheck, ProofreadCompareOutput, ProofreadOutput
+
+        parsed = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
+                               payload, "paragraphs", blocked)
+        if isinstance(parsed, ProofreadCompareOutput):
+            return ProofreadOutput(checked=[ParagraphCheck(unit_id=c.unit_id, gist=c.differs, ok=not c.differs.strip())
+                                            for c in parsed.checked], issues=parsed.issues)
+        return parsed
+
+    def _verdicts_asked_again(self, parsed: Any, valid: set[str], payload: dict[str, Any], stage: str,
+                              prompt: Any) -> Any:
         """With verdicts asked for: the paragraphs a stretch's answer left without one are sent again, alone (once);
         the rest is not checked twice. What still has none is counted as not looked at."""
         from ..llm.schemas import ProofreadOutput
 
         answered = {c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues}
-        missing = [p for p in visible if p["unit_id"] in valid - answered]
+        missing = [p for p in payload["paragraphs"] if p["unit_id"] in valid - answered]
         if not missing:
             return parsed
         blocked: list[str] = []
         try:
-            again = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
-                                  {"task": "proofread", "paragraphs": missing, "characters": cast, **extra,
-                                   "verdicts": True}, "paragraphs", blocked)
+            again = self._ask_proofread(stage, prompt, {**payload, "paragraphs": missing}, blocked)
         except FatalAPIError:
             raise
         except LLMError:
@@ -1466,16 +1545,21 @@ class ContextOrchestrator(Orchestrator):
                                     volume=self.volume, revealed=self.link_revealed,
                                     definitions=self.cfg.context.term_definitions,
                                     compact=self.cfg.translation.compact_payload)
-        if after:  # what follows, to read and not to check (a stretch of paragraphs asked again, ADR-098)
+        if after:  # what follows, to read and not to check (paragraphs asked again, ADR-098; ADR-124)
             extra["context_after"] = [{"ja": a["ja"], "zh": a["zh"]} for a in after]
-        visible = [{k: v for k, v in p.items() if not k.startswith("_")} for p in part]
+        compared = any("zh_reading" in p for p in part)  # else its Chinese could not be read: checked as usual
+        if compared:
+            prompt = load_prompt("proofread_compare")
+        verdicts = compared or self.cfg.context.proofread_verdicts
+        # who does an omitted action is read from the source again here, as measured: not handed over (ADR-124)
+        visible = [{k: v for k, v in p.items() if not k.startswith("_") and not (compared and k == "actions")}
+                   for p in part]
+        payload = {"task": "proofread", "paragraphs": visible, "characters": cast, **extra,
+                   **({"chinese_read": True} if compared else {"verdicts": True} if verdicts else {})}
         blocked: list[str] = []
         try:  # the content filter may refuse a stretch; it is then checked in halves
             stage = getattr(self, "_proofread_stage", "proofread")
-            parsed = call_in_parts(lambda pl: self._llm(stage, prompt, pl, [p["unit_id"] for p in pl["paragraphs"]]),
-                                   {"task": "proofread", "paragraphs": visible, "characters": cast, **extra,
-                                    **({"verdicts": True} if self.cfg.context.proofread_verdicts else {})},
-                                   "paragraphs", blocked)
+            parsed = self._ask_proofread(stage, prompt, payload, blocked)
         except FatalAPIError:
             raise
         except LLMError as exc:
@@ -1492,8 +1576,8 @@ class ContextOrchestrator(Orchestrator):
         assert isinstance(parsed, ProofreadOutput)
         valid = {p["unit_id"] for p in part} - set(blocked)  # what was really checked against the source
         looked = valid
-        if self.cfg.context.proofread_verdicts:  # paragraphs the model gave no verdict for were not looked at (ADR-055)
-            parsed = self._verdicts_asked_again(parsed, valid, visible, cast, extra, stage, prompt)
+        if verdicts:  # paragraphs the model gave no verdict for were not looked at (ADR-055)
+            parsed = self._verdicts_asked_again(parsed, valid, payload, stage, prompt)
             looked = valid & ({c.unit_id for c in parsed.checked} | {it.unit_id for it in parsed.issues})
             stats["sent"] = stats.get("sent", 0) + len(valid)
             stats["no_verdict"] = stats.get("no_verdict", 0) + len(valid - looked)
@@ -1527,8 +1611,11 @@ class ContextOrchestrator(Orchestrator):
                               f"{it.problem[:300]}" + (f" → {it.fix[:160]}" if it.fix.strip() else ""),
                               translation_id=tids[it.unit_id])
                 continue
-            if it.unit_id not in valid or it.severity == "low" or not it.problem.strip():
-                continue  # a small slip is not worth a retranslation
+            # a small slip is not worth a retranslation — but beside the Chinese reading a low one is a place where that
+            # reader stopped or read something else, and goes back like the others (ADR-124, 125; every fix is checked)
+            slip = it.severity == "low" and not compared
+            if it.unit_id not in valid or slip or not it.problem.strip():
+                continue
             if (it.unit_id, f"review:proofread_{it.kind}") in conflicts:
                 # came back unchanged earlier in this run: the rules pull apart, asking again gives the same text
                 stats["conflict_skipped"] = stats.get("conflict_skipped", 0) + 1
@@ -1598,10 +1685,37 @@ class ContextOrchestrator(Orchestrator):
             with self.lock, Transaction(self.conn):
                 stats = apply_naming(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
             self.reload_glossary()
+        self.shared_words_step(stats)
         if record_job:
             self._set_job("naming", self.book.id, "succeeded", None, stats)
         self.log(f"naming: {stats}")
         return stats
+
+    def shared_words_step(self, stats: dict[str, int]) -> None:
+        """After naming: different words of the book rendered with one Chinese word (ADR-127), asked in one request
+        when there are any. Refused or failed, the renderings stay as they are."""
+        with self.lock:
+            payload = shared_words.request(self.conn, self.book.id, definitions=self.cfg.context.term_definitions)
+        if payload is None:
+            return
+        try:
+            parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
+            with self.lock:
+                unusable = shared_words.unusable(self.conn, self.book.id, payload, parsed)
+            if unusable:  # the book has another thing by that name: chosen again, knowing so
+                payload = {**payload, "unusable": unusable}
+                parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
+        except FatalAPIError:
+            raise
+        except LLMError as exc:
+            self._finding(None, "naming_failed", "medium", f"words sharing a rendering: {str(exc)[:300]}")
+            return
+        assert isinstance(parsed, NamingOutput)
+        with self.lock, Transaction(self.conn):
+            got = shared_words.apply(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
+        self.reload_glossary()
+        stats.update({f"shared_{k}": v for k, v in got.items() if v})
+        self.log(f"  words sharing a rendering: {len(payload['groups'])} group(s) asked, {got}")
 
     def propose_names(self) -> None:
         """``ncte names propose``: naming for a volume whose read pass is already done."""
@@ -2075,9 +2189,14 @@ class ContextOrchestrator(Orchestrator):
         if "style" in ctx:  # voice notes also for characters present in the scene but not named in the batch
             from ..memory.style import load_style, style_payload
 
-            names = [n for c in mem.get("characters", []) for n in (c["name_ja"], c.get("name_zh") or "")]
+            here = {c["character_id"]: c for c in mem.get("characters", [])}
             with self.lock:
                 style = load_style(self.conn, self.book.id)
+                cards = {r[0]: r[1] for r in self.conn.execute("SELECT id, canonical_name FROM characters WHERE id IN "
+                                                               f"({','.join('?' * len(here))})", list(here))}
+            # a note is kept under the card's name and given under the one known here; a person may keep one by the Chinese
+            names = {n: n for c in here.values() for n in (c["name_ja"], c.get("name_zh") or "") if n in style.voices}
+            names |= {c["name_ja"]: cards[cid] for cid, c in here.items() if cards.get(cid) in style.voices}
             ctx["style"] = style_payload(style, " ".join(r["plain_text"] for r in batch.rows), names) or ctx["style"]
         return ctx
 

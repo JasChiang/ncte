@@ -220,6 +220,26 @@ def test_the_estimate_counts_each_pass(conn, cfg, fixtures):
         2 * one["high_usd"], abs=2e-4)
 
 
+def test_the_estimate_reads_the_chinese_alone_only_for_the_passes_that_compare(conn, cfg, fixtures):
+    """ADR-126: a cross pass on Claude compares; one on another model reads as before and needs no reading."""
+    from ncte.translation.dryrun import dry_run
+    from ncte.translation.orchestrator import RunOptions
+
+    cfg.context.proofread_chinese_first = True
+    book, _, _ = run_book(conn, cfg, fixtures["basic"], FakeLLM(), mode="context")
+    opts = RunOptions(mode="context", model=cfg.openrouter.model, force=True)
+    client = FakeLLM(models=[*FakeLLM().models, "claude/opus", "codex/gpt-6.1-sol"])
+
+    def reading(cross: str | None, passes: int) -> float:
+        cfg.review.cross_proofread_model, cfg.context.proofread_passes = cross, passes
+        est = dry_run(conn, cfg, book, opts, client, log=lambda m: None).stage_estimates
+        return est["chinese_read"]["high_usd"] if "chinese_read" in est else 0.0
+
+    one = reading(None, 1)
+    assert one > 0 and reading("claude/opus", 1) == one and reading("codex/gpt-6.1-sol", 1) == 0
+    assert reading("codex/gpt-6.1-sol", 2) == pytest.approx(one, abs=2e-4)
+
+
 def test_on_the_claude_plan_proofreading_does_two_passes_unless_set(tmp_path, monkeypatch):
     """ADR-066 (2026-10-20): on the Claude plan a second pass costs quota, not money, and found 6–8 more each time;
     OpenRouter stays at one. What the configuration says wins, also 1."""
