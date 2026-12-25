@@ -167,3 +167,22 @@ def test_the_indent_is_the_source_paragraphs():
     assert typeset("⟦1⟧　『喂。』⟦/1⟧", "⟦1⟧『おい』⟦/1⟧") == "⟦1⟧『喂。』⟦/1⟧"  # the indent after the opening placeholders
     assert typeset("⟦1⟧　⟦2/⟧喂。⟦/1⟧", "⟦1⟧⟦2/⟧　おい⟦/1⟧") == "⟦1⟧⟦2/⟧　喂。⟦/1⟧"  # an empty anchor among them
     assert typeset("⟦1⟧喂。⟦/1⟧", "⟦1⟧⟦2/⟧　おい⟦/1⟧") == "　⟦1⟧喂。⟦/1⟧"  # the anchor left out: indent in front
+
+
+def test_the_double_prime_quote_is_closed_one_way_and_kept_where_the_source_has_it():
+    """ADR-127: 〝〟 is written 〝〞 throughout; written as 「」, it is put back only when there is one way to read it."""
+    from ncte.qa.typeset import typeset
+
+    assert typeset("看見了〝光景〟。") == "看見了〝光景〞。"
+    assert typeset("「暗之獸」抓到了『我』。", "〝暗い獣〟が『私』を") == "〝暗之獸〞抓到了『我』。"
+    assert typeset("『「金色之獸」啊』", "『〝金色の獣〟ぉ』") == "『〝金色之獸〞啊』"  # quotes inside a line
+    assert typeset("『勇者』與『聖女』", "〝勇者〟と〝聖女〟") == "〝勇者〞與〝聖女〞"
+    # the source's own 「」 among them: which is which is not the program's to say
+    mixed = "「我的「羅莎琳」啊」"
+    assert typeset(mixed, "「私の〝ロザリンド〟」") == mixed
+    # one dropped, or a pair the source does not have: left as it is
+    assert typeset("「勇者」與聖女", "〝勇者〟と〝聖女〟") == "「勇者」與聖女"
+    assert typeset("「走吧」", "「行くぞ」") == "「走吧」"
+    assert ("quote_mismatch", "low") in run("「私の〝ロザリンド〟」", "「我的「羅莎琳」」")
+    assert ("quote_mismatch", "high") in run("〝契約〟をした者", "締約者")
+    assert not [t for t, _ in run("〝契約〟をした者", "訂下〝契約〟的人") if t == "quote_mismatch"]

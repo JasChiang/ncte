@@ -1,8 +1,8 @@
 """A second look at the read pass's disputed judgments, before naming and translation (ADR-033).
 
 Only what the first pass left in doubt is asked again, with the surrounding text: lines the model was unsure of
-(it named candidates but no speaker, its evidence for a stated speaker did not check, or it read another speaker for
-the rest of a speech), genders known only by inference, and characters merged when a name was
+(it named candidates but no speaker, its evidence for a stated speaker did not check, it read another speaker for
+the rest of a speech, or its reason names someone else than the person it chose, ADR-127), genders known only by inference, and characters merged when a name was
 revealed, and actions the reading inferred and gave to someone absent from the scene (a quoted line: who said it).
 The answers never become facts: a speaker stays ``inferred``; a doubtful inferred gender is dropped (the
 translation then uses 你); a merge judged "different" stops counting the merged description as this character
@@ -23,6 +23,8 @@ from ..memory import repository as repo
 from ..memory.db import utcnow
 from ..memory.visibility import shared_names, tell_apart
 from ..series import SERIES_SCOPE, volumes
+from .speaker import TO_LOOK_AT
+from .speaker_codes import contradicted, said_to
 
 CONTEXT_UNITS = 4  # paragraphs before and after a disputed line
 AROUND_CHARS = 200  # a paragraph around it: its opening
@@ -94,15 +96,18 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     ADR-104): a line's item carries the reading's picture of the scene at it; off, the requests are as without it."""
     names = _names(conn, book_id)
     items: list[dict[str, Any]] = []
+    otherwise = contradicted(conn, book_id)  # the reason names someone else than the person chosen (ADR-127)
     for u in conn.execute(
             "SELECT ut.*, un.ordinal FROM utterances ut JOIN units un ON un.id=ut.unit_id WHERE ut.book_id=? AND "
-            "ut.status IN ('inferred','unknown') AND ut.notes_json LIKE '%(to look at)%' AND ut.resolution_source!='verify' "
-            "ORDER BY un.ordinal", (book_id,)):  # answered by an earlier second look: not asked again (a re-read resets it)
+            "ut.status IN ('inferred','unknown') AND ut.resolution_source!='verify' "
+            "ORDER BY un.ordinal", (book_id,)).fetchall():  # answered by an earlier second look: not asked again (a re-read resets it)
+        if TO_LOOK_AT not in u["notes_json"] and u["id"] not in otherwise:
+            continue
         # the reading's candidates, and anyone the scene has (who speaks or is present there): the second look may find
         # the speaker the reading did not list (ADR-103 real run)
         cands = sorted(({h["candidate_character_id"] for h in conn.execute(
             "SELECT candidate_character_id FROM speaker_hypotheses WHERE utterance_id=?", (u["id"],))}
-            | _scene_people(conn, book_id, u["scene_id"])) & names.keys())
+            | _scene_people(conn, book_id, u["scene_id"]) | otherwise.get(u["id"], set())) & names.keys())
         evidence = _speaker_evidence(conn, book_id, u["id"])
         near = {o for o in evidence if abs(o - u["ordinal"]) <= CONTEXT_UNITS}
         item = {"ref": f"q:{u['id']}", "kind": "speaker", "quote": match_text(u["quote_text"])[:120],
@@ -182,6 +187,27 @@ def collect(conn: sqlite3.Connection, book_id: str, max_actions: int = MAX_ACTIO
     return items
 
 
+def listener_items(conn: sqlite3.Connection, book_id: str) -> list[dict[str, Any]]:
+    """After the second look: the lines said to someone who turned out to be the wrong code in their scene (ADR-127):
+    to whom are they said? Asked once (a line's answer is kept with what it was asked with)."""
+    names = _names(conn, book_id)
+    answered = {r[0]: r[1] for r in conn.execute("SELECT ref, fingerprint FROM verify_answers WHERE book_id=? AND ref LIKE "
+                                                 "'l:%'", (book_id,))}
+    items = []
+    for u, found in said_to(conn, book_id):
+        to = json.loads(u["addressee_ids_json"] or "[]")
+        cands = sorted((_scene_people(conn, book_id, u["scene_id"]) | found | set(to)) & names.keys()
+                       - {u["speaker_id_nullable"]})
+        item = {"ref": f"l:{u['id']}", "kind": "listener", "quote": match_text(u["quote_text"])[:120],
+                "speaker": names.get(u["speaker_id_nullable"], "unknown"), "context": _window(conn, book_id, u["ordinal"]),
+                "candidates": {c: names[c] for c in cands}, "first_answer": [names[x] for x in to if x in names],
+                "_ordinal": u["ordinal"]}
+        item["_fp"] = item["_fp_all"] = fingerprint(item)
+        if answered.get(item["ref"]) != item["_fp"]:
+            items.append(item)
+    return items
+
+
 def answer_valid(item: dict[str, Any], answer: str) -> bool:
     """An answer that can be applied (or a plain "unknown"): only these count as answered; an id not among the
     candidates or a value the kind does not take is asked again next time."""
@@ -199,7 +225,7 @@ def answer_valid(item: dict[str, Any], answer: str) -> bool:
         return answer in ("first", "third", "unclear")
     if kind == "question":
         return bool(answer)
-    if kind in ("group", "action"):
+    if kind in ("group", "action", "listener"):
         if kind == "group" and answer.startswith("same:"):
             return answer[5:] in cands
         return all(x.strip() in cands for x in answer.split(","))
@@ -595,6 +621,14 @@ def apply(conn: sqlite3.Connection, book_id: str, items: list[dict[str, Any]], p
                 stats["ignored"] += 1
                 continue
             _set_speaker(conn, key, new_id, status, note, stats, changed)
+        elif kind == "l":  # to whom a line is said, where its scene had someone by the wrong code (ADR-127)
+            to = [alive(x.strip()) for x in answer.split(",")] if answer != "unknown" and answer_valid(item, answer) else []
+            if not to or any(x is None for x in to):
+                stats["ignored"] += 1
+                continue
+            conn.execute("UPDATE utterances SET addressee_ids_json=?, addressee_status='inferred', updated_at=? WHERE id=? "
+                         "AND status!='human_verified'", (json.dumps(list(dict.fromkeys(to))), utcnow(), key))
+            stats["listeners_checked"] = stats.get("listeners_checked", 0) + 1
         elif kind == "g":
             if answer == item["first_answer"]:
                 stats["genders_kept"] += 1

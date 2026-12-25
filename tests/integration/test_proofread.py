@@ -55,6 +55,8 @@ def test_proofreading_reads_the_stretch_before_and_knows_who_lines_are_said_to(c
     cfg.context.proofread_chunk_units = 3
     run_book(conn, cfg, fixtures["basic"], FakeLLM(responders={**RESPONDERS, "proofread": proofread}), mode="context")
     assert len(seen) > 2
+    at = {r[0]: r[1] for r in conn.execute("SELECT id, ordinal FROM units")}
+    seen.sort(key=lambda p: at[p["paragraphs"][0]["unit_id"]])  # sent side by side: they arrive in any order
     assert "context_before" not in seen[0]
     later = [p for p in seen[1:] if "context_before" in p]
     assert later and all(1 <= len(p["context_before"]) <= 6 and set(p["context_before"][0]) == {"ja", "zh"}

@@ -156,9 +156,9 @@ def test_checking_steps_share_the_translators_rules():
 
 
 def test_quotes_follow_the_source_for_the_translator_and_the_proofreader():
-    """The source's marks are kept (「」 as 「」, 『』 as 『』, none added); proofreading reports a quote only when it
+    """The source's marks are kept (「」 as 「」, 『』 as 『』, 〝〟 as 〝〞 (ADR-127), none added); proofreading reports a quote only when it
     does not correspond to the source, never the Taiwan convention of 「」 outside 『』 inside."""
-    rule = "原文的「」譯成「」、『』譯成『』，不因臺灣出版慣例改成另一種；原文有引號的地方不要拿掉"
+    rule = "原文的「」譯成「」、『』譯成『』、〝〟譯成〝〞，不因臺灣出版慣例改成另一種；原文有引號的地方不要拿掉"
     static, _ = load_prompt("translate").render_parts({"units": []})
     assert rule in _rules(static)["2"] and "對話引號「」『』" not in static
     pr = load_prompt("proofread").render({"paragraphs": []})
@@ -166,6 +166,14 @@ def test_quotes_follow_the_source_for_the_translator_and_the_proofreader():
     assert rule in style and "和原文不對應" in style and "不是原文本身造成的" in style
     assert "外層「」內層『』" not in pr
     assert "要不要加引號" not in load_prompt("house_style").text
+
+
+def test_a_group_s_pronoun_follows_who_is_in_it_for_the_translator_and_the_proofreaders():
+    """ADR-127: 「她們」 like 「妳們」 only for a group of women, whether spoken to or told about."""
+    static, _ = load_prompt("translate").render_parts({"units": []})
+    assert "全是女性才用「妳們」「她們」" in static and "有人性別不明" in static
+    for task in ("proofread", "proofread_compare"):
+        assert "「他們／她們」與所指的那群人不符" in load_prompt(task).text
 
 
 def _prompts(tmp_path, body: str, partial: str | None) -> None:

@@ -194,12 +194,13 @@ def check_translation(*, unit_id: str, kind: str, source_text: str, plain_text: 
     # is a slip shown for proofreading to judge with the source (low); unpaired quotes may drop a line (medium). A pair
     # added or missing may be right or wrong by what it marks — 「阿爾汀」 for the source's アルテインという is fine,
     # quotes put around narration or an unquoted thought are not: the model decides with the text around (confirm)
-    pairs = (("「", "」"), ("『", "』"), ("《", "》"), ("〈", "〉"))
-    src_q = sum(source_text.count(o) for o, _ in pairs[:2])
-    out_q = sum(text.count(o) for o, _ in pairs)
-    balanced = all(text.count(o) == text.count(c) for o, c in pairs)
-    for o, c in pairs[:2]:
-        so, sc, to, tc = source_text.count(o), source_text.count(c), text.count(o), text.count(c)
+    pairs = (("「", "」"), ("『", "』"), ("〝", "〞"), ("《", "》"), ("〈", "〉"))
+    src_text, out_text = source_text.replace("〟", "〞"), text.replace("〟", "〞")  # one pair, closed in two ways (ADR-127)
+    src_q = sum(src_text.count(o) for o, _ in pairs[:3])
+    out_q = sum(out_text.count(o) for o, _ in pairs)
+    balanced = all(out_text.count(o) == out_text.count(c) for o, c in pairs)
+    for o, c in pairs[:3]:
+        so, sc, to, tc = src_text.count(o), src_text.count(c), out_text.count(o), out_text.count(c)
         if (so, sc) != (to, tc):
             sev = "medium" if not balanced else "low" if out_q == src_q else "high"
             what = "" if sev != "high" else " (a pair added)" if out_q > src_q else " (a pair missing)"

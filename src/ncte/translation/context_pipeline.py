@@ -23,6 +23,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from ..analysis import shared_words, speaker_codes
 from ..analysis.memory_update import apply_memory_update, build_memory_payload
 from ..analysis.naming import apply_naming, auto_settle, build_naming_payload, model_view, pending
 from ..analysis.scene import apply_scene_analysis, build_analysis_payload, forget_scene_cards, get_scene
@@ -717,6 +718,31 @@ class ContextOrchestrator(Orchestrator):
         if only is not None:
             items = [i for i in items if i["ref"] in set(only)]  # one answered since, or changed, is gone
         stats: dict[str, int] = {**saved, "items": len(items)} if only is None else {**saved, "unasked": 0}
+        unasked: list[str] = []
+        refused = self._look_again(items, stats, unasked)
+        if refused is None:
+            return
+        with self.lock:  # said to someone the look found to be another person (ADR-127): asked once that is known
+            listeners = verify.listener_items(self.conn, self.book.id)
+        late: list[str] = []
+        if listeners:
+            stats["listeners"] = stats.get("listeners", 0) + len(listeners)
+            also = self._look_again(listeners, stats, late)
+            if also is None:
+                return
+            refused += also
+        with self.lock, Transaction(self.conn):
+            speaker_codes.follow(self.conn, self.book.id)
+        left = [*unasked, *late]
+        self._end_step("verify", stats, left, record_job,
+                       answered=None if only is None else len(items) + len(listeners) - len(left) - refused)
+        self.log(f"second look: {stats}")
+
+    def _look_again(self, items: list[dict[str, Any]], stats: dict[str, int], unasked: list[str]) -> int | None:
+        """The second look's questions asked and their answers applied, counted in ``stats``; what was not asked goes to
+        ``unasked``. Returns how many the content filter refused; None when stopped (nothing applied)."""
+        from ..analysis import verify
+
         prompt = load_prompt("verify")
         chunks = [items[i:i + VERIFY_BATCH] for i in range(0, len(items), VERIFY_BATCH)]
         payloads = [{"task": "verify", "items": [{k: v for k, v in it.items() if not k.startswith("_")} for it in chunk]}
@@ -725,8 +751,7 @@ class ContextOrchestrator(Orchestrator):
         # nothing: the resumed run collects the same items and reuses the answers it has)
         answers, cut = self._ask_groups("verify", prompt, payloads, "items", "second look")
         if cut and self._paused("second look"):
-            return
-        unasked: list[str] = []
+            return None
         refused = 0
         went: dict[str, str] = {}
         for chunk, got in zip(chunks, answers, strict=True):
@@ -748,9 +773,7 @@ class ContextOrchestrator(Orchestrator):
                 for k, v in verify.apply(self.conn, self.book.id, chunk, parsed, self._finding, unapplied=unasked,
                                          went=went).items():
                     stats[k] = stats.get(k, 0) + v
-        self._end_step("verify", stats, unasked, record_job,
-                       answered=None if only is None else len(items) - len(unasked) - refused)
-        self.log(f"second look: {stats}")
+        return refused
 
     def gender_gaps_pass(self, *, record_job: bool = True) -> dict[str, int]:
         """After the second look: characters who matter and still have no gender, asked with sentences spread over
@@ -1662,10 +1685,37 @@ class ContextOrchestrator(Orchestrator):
             with self.lock, Transaction(self.conn):
                 stats = apply_naming(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
             self.reload_glossary()
+        self.shared_words_step(stats)
         if record_job:
             self._set_job("naming", self.book.id, "succeeded", None, stats)
         self.log(f"naming: {stats}")
         return stats
+
+    def shared_words_step(self, stats: dict[str, int]) -> None:
+        """After naming: different words of the book rendered with one Chinese word (ADR-127), asked in one request
+        when there are any. Refused or failed, the renderings stay as they are."""
+        with self.lock:
+            payload = shared_words.request(self.conn, self.book.id, definitions=self.cfg.context.term_definitions)
+        if payload is None:
+            return
+        try:
+            parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
+            with self.lock:
+                unusable = shared_words.unusable(self.conn, self.book.id, payload, parsed)
+            if unusable:  # the book has another thing by that name: chosen again, knowing so
+                payload = {**payload, "unusable": unusable}
+                parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
+        except FatalAPIError:
+            raise
+        except LLMError as exc:
+            self._finding(None, "naming_failed", "medium", f"words sharing a rendering: {str(exc)[:300]}")
+            return
+        assert isinstance(parsed, NamingOutput)
+        with self.lock, Transaction(self.conn):
+            got = shared_words.apply(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
+        self.reload_glossary()
+        stats.update({f"shared_{k}": v for k, v in got.items() if v})
+        self.log(f"  words sharing a rendering: {len(payload['groups'])} group(s) asked, {got}")
 
     def propose_names(self) -> None:
         """``ncte names propose``: naming for a volume whose read pass is already done."""
