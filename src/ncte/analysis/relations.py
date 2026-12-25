@@ -572,8 +572,7 @@ def _collapse_descriptive_same_person(conn: sqlite3.Connection, book_id: str, st
             continue
         if repo.not_same(conn, a["id"], b["id"]):
             continue
-        a_desc = repo.is_descriptive_name(a["canonical_name"])
-        b_desc = repo.is_descriptive_name(b["canonical_name"])
+        a_desc, b_desc = repo.described(a), repo.described(b)
         if a_desc == b_desc:
             continue
         drop, keep = (a, b) if a_desc else (b, a)

@@ -17,7 +17,7 @@ from typing import Any
 from ..analysis.relations import told_by_members
 from ..epub.units import match_text
 from ..memory.entities import entity_forms, senses
-from ..memory.repository import card_label, findable, is_generic_extra_name
+from ..memory.repository import card_label, described, findable
 from ..memory.visibility import relation_end
 from ..series import INF_POS, SERIES_SCOPE, Pos, volumes
 
@@ -199,7 +199,7 @@ def build_relations(conn: sqlite3.Connection, book_id: str, upto: Pos = INF_POS,
         if c is None:
             return False
         is_grp = bool(c["is_group"]) if "is_group" in c.keys() else False
-        if not (is_grp or is_generic_extra_name(c["canonical_name"])):
+        if not (is_grp or described(c)):
             return False
         aliases = json.loads(c["aliases_json"] or "[]")
         return not any(any(sep in a for sep in ("・", "･", "·")) for a in aliases)

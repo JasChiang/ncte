@@ -188,45 +188,17 @@ def placeholder_name(name: str) -> bool:
     return name.startswith("（敘述者")
 
 
-_DESC_PREFIX_RE = re.compile(
-    r"^(?:ある|一人の|別の|近くの|次の|他の|すれ違った|命じられた|命令された|外に居る|十数名の|数名の|老いた|若い|年配の|ひときわ)"
-)
-_DESC_NOUN_RE = re.compile(
-    r"(?:女性|男性|男|女|少女|少年|青年|老人|老婆|子供|子ども|人影|人物|者|生徒|職員|騎士|貴族|給仕|使用人|侍者|従者|執事|御者|兵士|店員|商人|作業員|文官|受験者|試験官)(?:たち|達|の二人|の男|の女|の一人)?$"
-)
-_DESC_MODIFIER_RE = re.compile(r"[のたるない].*(?:女性|男性|男|女|少女|少年|青年|老人|老婆|子供|子ども|人影|人物|者|生徒|職員|騎士|貴族|給仕|使用人|侍者|従者|執事|御者|兵士|店員|商人|作業員|文官|受験者|試験官)$")
 _HONORIFIC_SUFFIX_RE = re.compile(r"(?:さん|ちゃん|くん|君|様|さま|殿|先生|教員|嬢|氏|先輩|閣下|陛下|殿下|お嬢様|お母様|お父様)$")
 
 
-def is_descriptive_name(name: str) -> bool:
-    """Whether ``name`` is a Japanese descriptive phrase rather than a proper name or concise role title."""
-    s = name.strip()
-    if not s or placeholder_name(s):
-        return False
-    if "・" in s or "･" in s or "·" in s:
-        return False
-    if _DESC_PREFIX_RE.match(s) and _DESC_NOUN_RE.search(s):
-        return True
-    if len(s) >= 5 and _DESC_MODIFIER_RE.search(s):
-        return True
-    return False
+DESCRIBED = ("description", "common")
 
 
-_GENERIC_EXTRA_RE = re.compile(
-    r"^(?:女性|男性|若い|老いた|年配の|別の|他の)?"
-    r"(?:兵士|騎士|貴族|給仕|侍者|使用人|職員|生徒|学生|クラスメイト|同級生|"
-    r"民衆|村人|町人|住民|御者|作業員|文官|従者|付添人|取り巻き|受験者|"
-    r"通行人|見物人|客|店員|護衛|衛兵)"
-    r"(?:たち|達|の二人|の一人)?$"
-)
-
-
-def is_generic_extra_name(name: str) -> bool:
-    """Whether ``name`` denotes a nameless background extra or generic crowd (not a proper name or key role)."""
-    s = name.strip()
-    if not s or placeholder_name(s):
-        return False
-    return is_descriptive_name(s) or bool(_GENERIC_EXTRA_RE.match(s))
+def described(c: Any) -> bool:
+    """Whether the card is known by words that describe someone (「黒髪の女性」「兵士たち」) and not by a name or a title:
+    what the model said they are when it read the scene (``name_kind``, ADR-109). The program has no list of such words;
+    a card without the model's answer is taken as named."""
+    return c["name_kind"] in DESCRIBED
 
 
 def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new_name: str, *,
@@ -237,13 +209,13 @@ def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new
     and records ``new_name`` at ``ordinal`` so earlier scenes never see the revealed name early.
     """
     new = new_name.strip()
-    if not new or placeholder_name(new) or is_descriptive_name(new):
+    if not new or placeholder_name(new):
         return False
     c = conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()
     if c is None:
         return False
     old = str(c["canonical_name"])
-    if old == new or not (is_descriptive_name(old) or placeholder_name(old)):
+    if old == new or not (described(c) or placeholder_name(old)):
         return False
     # a word another card of the series has too, or known to name more than one person: whose name it is is not the
     # program's to say (taking it would also join the two cards' entities, and then the cards; ADR-121)
@@ -264,7 +236,8 @@ def promote_character_name(conn: sqlite3.Connection, book_id: str, cid: str, new
         g = conn.execute(f"SELECT target_term FROM glossary WHERE {SERIES_SCOPE} AND source_term=? "
                          "ORDER BY verified DESC, id LIMIT 1", (book_id, new)).fetchone()
         zh = g[0] if g and g[0] else c["display_name_zh"]
-    conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=?, aliases_json=?, updated_at=? WHERE id=?",
+    conn.execute("UPDATE characters SET canonical_name=?, name_kind='name', display_name_zh=?, aliases_json=?, "
+                 "updated_at=? WHERE id=?",
                  (new, zh, json.dumps(aliases, ensure_ascii=False), utcnow(), cid))
     follow_name(conn, book_id, old, new)
     # Unify glossary entity links when both old descriptive name and new real name are registered under different entities
@@ -619,9 +592,9 @@ def merge_characters(conn: sqlite3.Connection, keep_id: str, drop_id: str) -> No
         # shown only from where the name was first seen with it) and is no longer one of several (ADR-103)
         now = json.loads(conn.execute("SELECT aliases_json FROM characters WHERE id=?", (keep_id,)).fetchone()[0])
         renamed = [a for a in [keep["canonical_name"], *now] if a != drop["canonical_name"]]
-        conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=coalesce(?, display_name_zh), label='', "
-                     "aliases_json=?, updated_at=? WHERE id=?",
-                     (drop["canonical_name"], drop["display_name_zh"],
+        conn.execute("UPDATE characters SET canonical_name=?, name_kind=?, "
+                     "display_name_zh=coalesce(?, display_name_zh), label='', aliases_json=?, updated_at=? WHERE id=?",
+                     (drop["canonical_name"], drop["name_kind"], drop["display_name_zh"],
                       json.dumps(list(dict.fromkeys(renamed)), ensure_ascii=False), utcnow(), keep_id))
     # a way of speaking the house style gave the dropped card is the person's (ADR-121)
     who = conn.execute("SELECT canonical_name FROM characters WHERE id=?", (keep_id,)).fetchone()[0]

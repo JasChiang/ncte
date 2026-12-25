@@ -94,7 +94,7 @@ def promote_descriptive_cards(conn: sqlite3.Connection, book_id: str) -> int:
 
     promoted = 0
     for c in conn.execute("SELECT * FROM characters WHERE book_id=?", (book_id,)).fetchall():
-        if not repo.is_descriptive_name(c["canonical_name"]):
+        if not repo.described(c):
             continue
         names: dict[str, str | None] = {}
         for a in json.loads(c["aliases_json"] or "[]"):
@@ -364,7 +364,8 @@ def _fix_character(conn: sqlite3.Connection, book_id: str, cid: str, option: dic
         aliases = [a for a in json.loads(c["aliases_json"] or "[]") if a != option["name_ja"]]
         if form not in aliases:
             aliases.append(form)
-        conn.execute("UPDATE characters SET canonical_name=?, display_name_zh=?, aliases_json=?, updated_at=? WHERE id=?",
+        conn.execute("UPDATE characters SET canonical_name=?, name_kind='description', display_name_zh=?, aliases_json=?, "
+                     "updated_at=? WHERE id=?",
                      (option["name_ja"], option["name_zh"], json.dumps(aliases, ensure_ascii=False), utcnow(), cid))
         repo.follow_name(conn, book_id, c["canonical_name"], option["name_ja"])
         other = conn.execute("SELECT canonical_name, display_name_zh FROM characters WHERE id=?",

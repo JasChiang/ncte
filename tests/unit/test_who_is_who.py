@@ -54,9 +54,13 @@ def unit(conn: sqlite3.Connection, v: int, o: int, text: str) -> str:
     return uid
 
 
-def card(conn: sqlite3.Connection, v: int, o: int, ja: str, zh: str = "", aliases: tuple[str, ...] = ()) -> str:
-    return repo.upsert_character(conn, f"b{v}", ja, name_zh=zh or ja, aliases=list(aliases), unit_id=f"b{v}u{o}",
-                                 ordinal=o, origin="scene_analysis")[0]
+def card(conn: sqlite3.Connection, v: int, o: int, ja: str, zh: str = "", aliases: tuple[str, ...] = (),
+         kind: str = "name") -> str:
+    """``kind``: what the reading said the words are (``name_kind``)."""
+    cid = repo.upsert_character(conn, f"b{v}", ja, name_zh=zh or ja, aliases=list(aliases), unit_id=f"b{v}u{o}",
+                                ordinal=o, origin="scene_analysis")[0]
+    conn.execute("UPDATE characters SET name_kind=? WHERE id=?", (kind, cid))
+    return cid
 
 
 def line(conn: sqlite3.Connection, v: int, o: int, who: str | None, text: str = "「うん」", i: int = 0) -> None:
@@ -92,7 +96,7 @@ def collapse(conn: sqlite3.Connection, book: str = "b1") -> dict[str, int]:
 
 
 def test_an_identity_revealed_after_both_were_seen_stays_two_cards_until_then(conn):
-    hood = card(conn, 1, 2, "フードを被った謎の男", "戴兜帽的神祕男子")
+    hood = card(conn, 1, 2, "フードを被った謎の男", "戴兜帽的神祕男子", kind="description")
     knight = card(conn, 1, 5, "カイル・ナイト", "凱爾·奈特")
     relation(conn, 1, hood, knight, "同一人", 40, kind="same_person")
     assert not collapse(conn)
@@ -101,7 +105,7 @@ def test_an_identity_revealed_after_both_were_seen_stays_two_cards_until_then(co
 
 
 def test_an_identity_given_where_the_later_card_appears_is_one_card(conn):
-    hood = card(conn, 1, 2, "フードを被った謎の男")
+    hood = card(conn, 1, 2, "フードを被った謎の男", kind="description")
     knight = card(conn, 1, 5, "カイル・ナイト")
     relation(conn, 1, hood, knight, "同一人", 5, kind="same_person")
     assert collapse(conn) == {"same_person_merged": 1}
@@ -109,14 +113,14 @@ def test_an_identity_given_where_the_later_card_appears_is_one_card(conn):
 
 
 def test_a_reveal_in_the_second_volume_does_not_join_two_cards_of_the_first(conn):
-    hood = card(conn, 1, 2, "フードを被った謎の男")
+    hood = card(conn, 1, 2, "フードを被った謎の男", kind="description")
     knight = card(conn, 1, 5, "カイル・ナイト")
     relation(conn, 2, hood, knight, "同一人", 1, kind="same_person")
     assert not collapse(conn, "b2") and {hood, knight} <= cards(conn)
 
 
 def test_cards_of_two_genders_or_with_another_relation_are_not_joined(conn):
-    a, b = card(conn, 1, 2, "黒髪の若い女性"), card(conn, 1, 5, "カイル・ナイト")
+    a, b = card(conn, 1, 2, "黒髪の若い女性", kind="description"), card(conn, 1, 5, "カイル・ナイト")
     repo.set_gender(conn, "b1", a, "female", ordinal=2, quote="女性", origin="llm")
     repo.set_gender(conn, "b1", b, "male", ordinal=5, quote="彼", origin="llm")
     relation(conn, 1, a, b, "同一人", 5, kind="same_person")
@@ -127,7 +131,7 @@ def test_cards_of_two_genders_or_with_another_relation_are_not_joined(conn):
 
 
 def test_joining_two_cards_leaves_no_relation_of_someone_with_themself(conn):
-    a, b = card(conn, 1, 2, "フードを被った謎の男"), card(conn, 1, 5, "カイル・ナイト")
+    a, b = card(conn, 1, 2, "フードを被った謎の男", kind="description"), card(conn, 1, 5, "カイル・ナイト")
     relation(conn, 2, a, b, "同一人", 3, kind="same_person")
     repo.merge_characters(conn, b, a)
     assert conn.execute("SELECT COUNT(*) FROM relations WHERE a_id=b_id").fetchone()[0] == 0
@@ -146,7 +150,7 @@ def test_two_people_answered_not_to_be_one_are_not_reconciled(conn):
 # ------------------------------------------------------------------ a description and a name
 
 def test_a_word_the_memory_step_adds_does_not_rename_the_card(conn):
-    who = card(conn, 1, 1, "黒髪の若い女性", "黑髮的年輕女性")
+    who = card(conn, 1, 1, "黒髪の若い女性", "黑髮的年輕女性", kind="description")
     unit(conn, 1, 2, "組合長は頷いた。")
     scene = conn.execute("SELECT * FROM scenes WHERE id='s1'").fetchone()
     apply_memory_update(conn, "b1", scene, MemoryUpdateOutput(scene_summary="", facts=[], prop_states=[], glossary_candidates=[
@@ -158,7 +162,7 @@ def test_a_word_the_memory_step_adds_does_not_rename_the_card(conn):
 
 def test_naming_takes_only_a_word_labelled_as_the_full_name(conn):
     def named(ja: str, aliases: tuple[str, ...], full: tuple[str, ...] = ()) -> str:
-        who = card(conn, 1, 1, ja, aliases=aliases)
+        who = card(conn, 1, 1, ja, aliases=aliases, kind="description")
         for a in aliases:
             repo.ensure_glossary(conn, "b1", a, "譯" + a, category="character", origin="t", first_unit_id=None)
         for a in full:
@@ -175,7 +179,7 @@ def test_naming_takes_only_a_word_labelled_as_the_full_name(conn):
 @pytest.mark.parametrize("how", ["name", "alias", "shared"])
 def test_a_name_another_card_of_the_series_has_is_not_taken(conn, how):
     other = card(conn, 1, 1, "アルマ・カノス" if how == "name" else "学院長", aliases=() if how == "name" else ("アルマ・カノス",))
-    who = card(conn, 2, 1, "黒髪の若い女性", aliases=("アルマ・カノス",) if how != "shared" else ())
+    who = card(conn, 2, 1, "黒髪の若い女性", aliases=("アルマ・カノス",) if how != "shared" else (), kind="description")
     if how == "shared":
         conn.execute("UPDATE characters SET aliases_json='[]' WHERE id=?", (other,))
         for ja in ("アルマ・カノス", "学院長"):
@@ -210,7 +214,7 @@ def test_a_later_reading_does_not_hide_who_someone_is(conn):
 
 def test_relations_so_far_never_use_a_name_revealed_later(conn):
     a = card(conn, 1, 1, "ミナ", "米娜")
-    masked, b = card(conn, 1, 2, "覆面の男", "蒙面男子"), card(conn, 1, 40, "カイル・ナイト", "凱爾·奈特")
+    masked, b = card(conn, 1, 2, "覆面の男", "蒙面男子", kind="description"), card(conn, 1, 40, "カイル・ナイト", "凱爾·奈特")
     repo.ensure_glossary(conn, "b1", "覆面の男", "蒙面男子", category="character", origin="t", first_unit_id=None)
     repo.merge_characters(conn, b, masked)  # revealed at 40
     note(conn, 1, a, b, "主從", 3, a_is="主人", b_is="隨從")
@@ -279,7 +283,7 @@ def test_a_volume_read_again_is_shown_only_the_other_volumes_style(conn):
 
 
 def test_a_way_of_speaking_follows_the_card_to_its_name(conn):
-    who = card(conn, 1, 2, "黒髪の若い女性", "黑髮的年輕女性", aliases=("アルマ・カノス",))
+    who = card(conn, 1, 2, "黒髪の若い女性", "黑髮的年輕女性", aliases=("アルマ・カノス",), kind="description")
     repo.ensure_glossary(conn, "b1", "アルマ・カノス", "阿爾瑪·卡諾斯", category="character", origin="t", first_unit_id=None)
     styled(conn, "b1", [], {who: "〜っす"})
     assert promote_descriptive_cards(conn, "b1") == 1

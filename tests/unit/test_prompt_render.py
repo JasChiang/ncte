@@ -168,12 +168,19 @@ def test_quotes_follow_the_source_for_the_translator_and_the_proofreader():
     assert "要不要加引號" not in load_prompt("house_style").text
 
 
-def test_a_group_s_pronoun_follows_who_is_in_it_for_the_translator_and_the_proofreaders():
-    """ADR-127: 「她們」 like 「妳們」 only for a group of women, whether spoken to or told about."""
+def test_you_and_they_are_explained_once_for_every_step_that_writes_or_checks_them():
+    """ADR-128: 你／妳, 他／她 and their plurals (ADR-127) are one text (``_shared/gender_words``), read by the
+    translator and by every step that checks the translation; no prompt has a version of its own."""
+    from pathlib import Path
+
+    from ncte.llm.prompt_loader import includes
+
+    steps = ("translate", "confirm", "review", "fix_check", "proofread", "proofread_compare", "reader")
+    assert all("gender_words" in includes(t) for t in steps)
     static, _ = load_prompt("translate").render_parts({"units": []})
     assert "全是女性才用「妳們」「她們」" in static and "有人性別不明" in static
-    for task in ("proofread", "proofread_compare"):
-        assert "「他們／她們」與所指的那群人不符" in load_prompt(task).text
+    prompts = Path(__file__).parents[2] / "prompts"
+    assert not [p.parent.name for p in prompts.glob("*/v*.md") if "妳們" in p.read_text(encoding="utf-8")]
 
 
 def _prompts(tmp_path, body: str, partial: str | None) -> None:
@@ -240,9 +247,9 @@ def test_a_guessed_listener_or_gender_does_not_make_a_neutral_you_wrong():
     """A6 (ADR-067): the translator uses the neutral 你 when the listener or gender is only inferred; proofreading
     and the reader's look do not report that as an error."""
     pr = load_prompt("proofread").render({"paragraphs": []})
-    assert "（推測）" in _bullet(pr, "speaker") and "不分性別的「你」不算錯" in _bullet(pr, "speaker")
+    assert all(w in _bullet(pr, "speaker") for w in ("（推測）", "不分性別的「你」", "不算錯"))
     rd = load_prompt("reader").render({"paragraphs": []})
-    assert "(inferred)" in _bullet(rd, "voice") and "不據此回報" in _bullet(rd, "voice")
+    assert "(inferred)" in _bullet(rd, "voice") and "不分性別的「你」" in _bullet(rd, "voice")
 
 
 def test_memory_enums_are_explained_with_the_schemas_values():
