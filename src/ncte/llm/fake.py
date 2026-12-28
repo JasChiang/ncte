@@ -177,6 +177,11 @@ def default_false_friends(payload: dict[str, Any], req: Any) -> dict[str, Any]:
                       for w in payload.get("words", []) if w.get("examples")]}
 
 
+def default_consistency(payload: dict[str, Any], req: Any) -> dict[str, Any]:
+    """Nothing goes by two names."""
+    return {"words": []}
+
+
 def default_terms(payload: dict[str, Any], req: Any) -> dict[str, Any]:
     """Defines nothing (a term without enough material may be left out) and names no further term."""
     return {"candidates": []} if payload.get("task") == "term_candidates" else {"terms": []}
@@ -217,6 +222,7 @@ DEFAULTS: dict[str, Responder] = {
     "fix_check": default_fix_check,
     "terms": default_terms,
     "false_friends": default_false_friends,
+    "consistency": default_consistency,
     "official_extract": default_official_extract,
 }
 

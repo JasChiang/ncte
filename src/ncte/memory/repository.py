@@ -452,10 +452,10 @@ def set_official_glossary(conn: sqlite3.Connection, book_id: str, source: str, t
     return True
 
 
-def note_false_friend(conn: sqlite3.Connection, book_id: str, source: str, target: str, note: str, *,
-                      first_unit_id: str | None = None) -> bool:
-    """A kanji word the model found to read otherwise in Taiwan Chinese: its rendering as a glossary term, unverified
-    and marked as the model's, with why. A person's entry, official entry and a verified name are left as they are."""
+def note_rendering(conn: sqlite3.Connection, book_id: str, source: str, target: str, note: str, *,
+                   first_unit_id: str | None = None) -> bool:
+    """A rendering a step after the translation settled (a kanji word that reads otherwise in Taiwan Chinese, one name
+    for one thing over the book): a glossary term, unverified and marked as the model's, with why. A person's entry, official entry and a verified name are left as they are."""
     row = conn.execute(f"SELECT * FROM glossary WHERE {SERIES_SCOPE} AND source_term=?", (book_id, source)).fetchone()
     if row is not None and (row["verified"] or row["category"] == "character" or row["origin"] in ("user", "official")):
         return False

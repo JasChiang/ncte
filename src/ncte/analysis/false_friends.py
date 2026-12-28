@@ -160,8 +160,8 @@ def apply(conn: sqlite3.Connection, book_id: str, results: list[tuple[FalseFrien
                 note = f"{NOTE}：{a.reason.strip()}"
                 if zh != primary:
                     note = f"{note}（備選：{zh}）"
-                if repo.note_false_friend(conn, book_id, w["ja"], primary, note[:300],
-                                          first_unit_id=w["hits"][0]["unit_id"]):
+                if repo.note_rendering(conn, book_id, w["ja"], primary, note[:300],
+                                       first_unit_id=w["hits"][0]["unit_id"]):
                     stats["glossary"] += 1
                 differs.append({**w, "suggestion": zh, "reason": a.reason.strip()})
     return stats, differs

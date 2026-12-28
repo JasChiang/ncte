@@ -33,7 +33,7 @@ FIX_OPEN = ("fix_still_wrong", "fix_regressed", "fix_undecided", "fix_unchecked"
 NOT_SEEN = ("review_blocked", "proofread_blocked", "reader_blocked")
 CONFLICT = "rule_conflict"
 SAMPLE = 20
-READ_STEPS = ("verify", "gender_gaps", "relations", "impressions", "house_style", "terms", "false_friends")
+READ_STEPS = ("verify", "gender_gaps", "relations", "impressions", "house_style", "terms", "false_friends", "consistency")
 LIMITS = tuple(f"{s}_blocked" for s in READ_STEPS)
 LATE = tuple(f"{s}_after_translation" for s in READ_STEPS)
 

@@ -623,6 +623,18 @@ class FalseFriend(_M):
     evidence: list[str] = Field(default_factory=list)  # the codes of the examples the answer rests on
 
 
+class OneName(_M):
+    ref: str
+    variants: list[str]  # the names the translation gives this one thing, as written there
+    use: str  # the one the whole book uses
+    change: list[str] = Field(default_factory=list)  # the codes of the places to change to it
+    reason: str
+
+
+class ConsistencyOutput(_M):
+    words: list[OneName] = Field(default_factory=list)
+
+
 class FalseFriendsOutput(_M):
     words: list[FalseFriend]
 
@@ -671,6 +683,7 @@ SCHEMAS: dict[str, type[BaseModel]] = {
     "fix_check": FixCheckOutput,
     "terms": TermsOutput,
     "false_friends": FalseFriendsOutput,
+    "consistency": ConsistencyOutput,
     "official_extract": OfficialExtractOutput,
 }
 

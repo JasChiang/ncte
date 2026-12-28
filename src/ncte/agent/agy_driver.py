@@ -61,6 +61,7 @@ _PHASE_OF: dict[str, str] = {
     "review": "check",
     "confirm": "check",
     "false_friends": "check",
+    "consistency": "check",
     "proofread": "proofread",
     "chinese_read": "chinese",  # sessions of its own: they must not have seen the source (ADR-124)
     "reader": "check",

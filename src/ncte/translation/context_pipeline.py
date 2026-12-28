@@ -23,7 +23,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from ..analysis import shared_words, speaker_codes
+from ..analysis import speaker_codes
 from ..analysis.memory_update import apply_memory_update, build_memory_payload
 from ..analysis.naming import apply_naming, auto_settle, build_naming_payload, model_view, pending
 from ..analysis.scene import apply_scene_analysis, build_analysis_payload, forget_scene_cards, get_scene
@@ -270,7 +270,7 @@ class ContextOrchestrator(Orchestrator):
                 done = self.conn.execute("SELECT updated_at, checkpoint_json FROM jobs WHERE book_id=? AND stage=? AND "
                                          "target_id=? AND status='succeeded' ORDER BY id DESC LIMIT 1",
                                          (self.book.id, stage, self.book.id)).fetchone()
-                if done is not None and stage in ("proofread", "reader", "false_friends"):
+                if done is not None and stage in ("proofread", "reader", "false_friends", "consistency"):
                     # only what was translated since the book was last gone over whole
                     upto = json.loads(done["checkpoint_json"] or "{}").get("upto_translation_id")
                     if upto is not None:
@@ -297,6 +297,8 @@ class ContextOrchestrator(Orchestrator):
         if not self.opts.read_only:
             if self.cfg.context.false_friends and not self.opts.unit_ids:
                 add("false_friends", len(scene_ids) + 1)
+            if self.cfg.context.consistency and not self.opts.unit_ids:
+                add("consistency", len(scene_ids) + 1)
             if self.cfg.context.proofread and not self.opts.unit_ids:
                 add("proofread", len(scene_ids) + 1)
             if self.cfg.context.reader_pass and not self.opts.unit_ids:
@@ -359,7 +361,7 @@ class ContextOrchestrator(Orchestrator):
             with self.lock:
                 self.conn.execute("UPDATE qa_findings SET status='superseded' WHERE book_id=? AND type=? AND "
                                   "status='open' AND run_id!=?", (self.book.id, f"{stage}_blocked", self.run_id))
-        elif answered and stage != "false_friends" and self._translated_before():
+        elif answered and stage not in ("false_friends", "consistency") and self._translated_before():
             # the book's newest translation when they came: a paragraph translated after it had them
             self._finding(None, f"{stage}_after_translation", "low",
                           f"{answered} item(s) of {stage} were answered after the book was translated: the translation "
@@ -599,6 +601,8 @@ class ContextOrchestrator(Orchestrator):
             self.review_leftovers()
         if not self._stop_reason:
             self.false_friends_pass()  # the book's first translation is done: its same-form words, before proofreading
+        if not self._stop_reason:
+            self.consistency_pass()  # and one name for one thing over the whole book
         if not self._stop_reason:
             self.proofread_pass()  # against the source first; the reader then reads the corrected Chinese
         if not self._stop_reason:
@@ -1005,7 +1009,7 @@ class ContextOrchestrator(Orchestrator):
 
     def style_follows_naming(self) -> dict[str, str]:
         """After naming: a name the house style wrote as it was then, rendered differently now, is replaced in the
-        style's voices (2.12). What it saw is then the current glossary, so a resumed run does not replace again."""
+        style's rules and voices (2.12, ADR-130). What it saw is then the current glossary, so a resumed run does not replace again."""
         from ..analysis import house_style
 
         job = self._job("house_style", self.book.id)
@@ -1276,6 +1280,83 @@ class ContextOrchestrator(Orchestrator):
         self.log(f"same-form words: {stats}")
         return stats
 
+    def consistency_pass(self, *, record_job: bool = True) -> dict[str, int]:
+        """After the first translation, with the whole book at hand (``analysis.consistency``, ADR-131): recurring
+        words the scenes rendered differently are put to the model, which says which are one thing under two names,
+        the name to keep and the places to change; those go back to the translator, each fix checked against the
+        source. Recorded as a job; a later run asks again only about words in what was translated since."""
+        from ..analysis import consistency as cs
+        from ..llm.schemas import ConsistencyOutput
+        from .review import in_conflict, new_stats
+
+        if not self.cfg.context.consistency or not self._step_due("consistency", record_job):
+            return {}
+        saved = self._begin_job("consistency") if record_job else {}
+        only = saved.pop("unasked_ids", None)  # resumed after a partial step: only the words it did not ask
+        since = saved.get("since_translation_id")
+        with self.lock:
+            words = cs.collect(self.conn, self.book.id, self._story_files())
+        if only is not None:
+            words = [w for w in words if w["ja"] in set(only)]
+        elif since is not None:
+            words = [w for w in words if any(p["tid"] > since for p in [*w["same"], *w["other"]])]
+        stats: dict[str, int] = {**new_stats(words=len(words), blocked=0, failed=0)} if only is None else \
+            {**saved, "failed": 0}
+        unasked: list[str] = []
+        results: list[tuple[ConsistencyOutput, dict[str, Any]]] = []
+        with self.lock:
+            groups = cs.requests(self.conn, self.book.id, words)
+        answers, cut = self._ask_groups("consistency", load_prompt("consistency"), [req for req, _ in groups], "words",
+                                        "one name for one thing")
+        if cut and self._paused("one name for one thing"):  # the answers so far are reused on resume
+            return stats
+        for (_req, lk), got in zip(groups, answers, strict=True):
+            if got is None:
+                continue
+            parsed, blocked, exc, failed = got
+            if blocked:  # refused again if asked again: a known limit, not left for a resume (ADR-102)
+                self._finding(None, "consistency_blocked", "low", "the content filter refused the recurring words "
+                              + "、".join(lk["_words"][r]["ja"] for r in blocked if r in lk["_words"])[:240])
+            if exc is not None:
+                self._finding(None, "consistency_failed", "medium", f"{len(failed)} word(s) not asked: {str(exc)[:260]}")
+                stats["failed"] += len(failed)
+                unasked += [lk["_words"][r]["ja"] for r in failed if r in lk["_words"]]
+            stats["blocked"] = stats.get("blocked", 0) + len(blocked)
+            if parsed is not None:
+                assert isinstance(parsed, ConsistencyOutput)
+                results.append((parsed, lk))
+        found: list[dict[str, Any]] = []
+        if results:
+            with self.lock:
+                counts, found = cs.apply(self.conn, self.book.id, results)
+            for k, v in counts.items():
+                stats[k] = stats.get(k, 0) + v
+            self.reload_glossary()  # the fixes are translated with the new entries
+        feedback: dict[str, list[dict[str, Any]]] = {}
+        conflicts = in_conflict(self, {h["unit_id"] for w in found for h in w["hits"]})
+        for w in found:
+            for h in w["hits"]:
+                if (h["unit_id"], f"review:{cs.ISSUE}") in conflicts:  # came back unchanged earlier in this run
+                    stats["conflict_skipped"] = stats.get("conflict_skipped", 0) + 1
+                    continue
+                stats["issues"] += 1
+                fid = self._finding(h["unit_id"], f"review:{cs.ISSUE}", "medium", f"{w['ja']}: 「{h['variant']}」 → "
+                                    f"「{w['use']}」 {w['reason'][:240]}", translation_id=h["tid"])
+                feedback.setdefault(h["unit_id"], []).append(
+                    {"issue_type": cs.ISSUE, "evidence": f"原文的「{w['ja']}」在這一段叫「{h['variant']}」，全書統一用"
+                     f"「{w['use']}」：{w['reason']}", "suggestion": f"{w['use']}\n{cs.FIX_NOTE}", "finding_id": fid})
+        if feedback:
+            self._fix_found(feedback, stats, side_by_side=True)
+            if self._paused("one name for one thing"):  # the places changed so far are no longer found on resume
+                return stats
+        upto = saved.get("upto_translation_id") if only is not None else None
+        self._end_step("consistency", stats, unasked, record_job,
+                       extra={"upto_translation_id": upto if upto is not None else self._last_translation_id(),
+                              **({"since_translation_id": since} if since is not None else {})},
+                       answered=None if only is None else len(words) - len(unasked), renew=since is None)
+        self.log(f"one name for one thing: {stats}")
+        return stats
+
     def proofread_pass(self, *, record_job: bool = True) -> dict[str, Any]:
         """Pass 3b (ADR-051): every paragraph against its source; real errors go back to the translator. Recorded as
         a job, it keeps how far it got after each stretch (with its retranslations and their checks): paused or
@@ -1318,6 +1399,11 @@ class ContextOrchestrator(Orchestrator):
             if record_job:  # the next pass begins: a run stopped now starts it again on resume, not the one before
                 self._set_job("proofread", self.book.id, "running", None, {**saved, "pass": k, "passes": done})
             self.log(f"proofreading pass {k - 1} of {n}: {done[-1]}; pass {k} checks the whole current translation")
+        if not self._stop_reason:  # corrections the fix check refused: the comparing model's last word (ADR-130)
+            from .review import settle_disputes
+
+            if (second := settle_disputes(self))["disputed"]:
+                self.log(f"proofreading: corrections the fix check refused, read once more: {second}")
         if n > 1:
             passes = [*done, _one_pass(stats)]
             stats = {**_added_up(passes), **({"since_translation_id": since} if since is not None else {}),
@@ -1685,37 +1771,10 @@ class ContextOrchestrator(Orchestrator):
             with self.lock, Transaction(self.conn):
                 stats = apply_naming(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
             self.reload_glossary()
-        self.shared_words_step(stats)
         if record_job:
             self._set_job("naming", self.book.id, "succeeded", None, stats)
         self.log(f"naming: {stats}")
         return stats
-
-    def shared_words_step(self, stats: dict[str, int]) -> None:
-        """After naming: different words of the book rendered with one Chinese word (ADR-127), asked in one request
-        when there are any. Refused or failed, the renderings stay as they are."""
-        with self.lock:
-            payload = shared_words.request(self.conn, self.book.id, definitions=self.cfg.context.term_definitions)
-        if payload is None:
-            return
-        try:
-            parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
-            with self.lock:
-                unusable = shared_words.unusable(self.conn, self.book.id, payload, parsed)
-            if unusable:  # the book has another thing by that name: chosen again, knowing so
-                payload = {**payload, "unusable": unusable}
-                parsed = self._ask_once_more("naming", load_prompt("shared_words"), payload, "words sharing a rendering")
-        except FatalAPIError:
-            raise
-        except LLMError as exc:
-            self._finding(None, "naming_failed", "medium", f"words sharing a rendering: {str(exc)[:300]}")
-            return
-        assert isinstance(parsed, NamingOutput)
-        with self.lock, Transaction(self.conn):
-            got = shared_words.apply(self.conn, self.book.id, payload, parsed, run_id=self.run_id)
-        self.reload_glossary()
-        stats.update({f"shared_{k}": v for k, v in got.items() if v})
-        self.log(f"  words sharing a rendering: {len(payload['groups'])} group(s) asked, {got}")
 
     def propose_names(self) -> None:
         """``ncte names propose``: naming for a volume whose read pass is already done."""

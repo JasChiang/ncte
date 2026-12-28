@@ -194,6 +194,9 @@ class ContextConfig(_Strict):
     # (found by string match) are put to the model, which says which ones read otherwise in Taiwan Chinese; those get
     # a glossary entry and their paragraphs go back to the translator
     false_friends: bool = True
+    # then, still before proofreading: recurring words the scenes rendered differently (found by counting strings) are
+    # put to the model, which says which are one thing under two names and where to change them (ADR-131)
+    consistency: bool = True
     # facts given with a fix in the "window" scope (``translation.fix_scope``): chosen for the fixed paragraphs and the
     # window around them
     fix_fact_quota: int = Field(4, ge=0, le=50)
@@ -521,6 +524,7 @@ def proofread_chinese_first(cfg: Config) -> bool:
 
 
 CROSS_PROOFREAD = "proofread:cross"  # the step name of a proofreading pass on another company's model (ADR-082)
+CROSS_FIX_CHECK = "fix_check:cross"  # that model's last word on its corrections the fix check refused (ADR-130)
 CROSS_COMPARES = ("claude/",)  # the sources measured comparing beside the Chinese reading (ADR-126)
 
 
@@ -537,7 +541,7 @@ READS_LIKE_ANALYSIS = ("scene_read", "speaker_lookback")  # steps that take scen
 def reasoning_setting(cfg: Config, stage: str) -> str | None:
     """The reasoning setting a step's requests use: its own (``stage_reasoning``) or the run's (``reasoning_effort``).
     None = send nothing (the model's default)."""
-    if stage == CROSS_PROOFREAD and cross_compares(cfg):  # as measured, and the plan's use with it (ADR-126)
+    if stage in (CROSS_PROOFREAD, CROSS_FIX_CHECK) and cross_compares(cfg):  # as measured, and the plan's use with it (ADR-126)
         return cfg.openrouter.stage_reasoning.get(CROSS_PROOFREAD, "medium")
     stage = stage.split(":")[0]
     if stage in READS_LIKE_ANALYSIS and stage not in cfg.openrouter.stage_reasoning:
@@ -552,7 +556,7 @@ JUDGING_STAGES = ("fix_check", "review", "proofread", "reader", "confirm", "veri
 def stage_model(cfg: Config, stage: str, default: str) -> str:
     """The model a step's requests use: ``stage_models``, else ``review_model`` for review and its fix check, else the
     run's model."""
-    if stage == CROSS_PROOFREAD and cfg.review.cross_proofread_model:
+    if stage in (CROSS_PROOFREAD, CROSS_FIX_CHECK) and cfg.review.cross_proofread_model:
         return cfg.review.cross_proofread_model
     stage = stage.split(":")[0]
     if m := cfg.openrouter.stage_models.get(stage):

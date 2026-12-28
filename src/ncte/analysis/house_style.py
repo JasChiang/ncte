@@ -218,26 +218,35 @@ def names_seen(conn: sqlite3.Connection, book_id: str) -> dict[str, str]:
 
 
 def follow_renames(conn: sqlite3.Connection, book_id: str, seen: dict[str, str]) -> dict[str, str]:
-    """Naming came after the house style (ADR-053) and may render a name differently from what the style saw: the
-    old rendering is replaced with the new one in the model-chosen style's voices. A plain string replacement, like a
+    """Naming came after the house style (ADR-053) and may render a name differently from what the style saw. The style
+    is asked not to write renderings of names (ADR-130); where it did, the old one is replaced with the new one, in the
+    model-chosen rules and voices alike, so the translator is never told two names. A plain string replacement, like a
     rename (``translation/rename.py``): nothing is judged. A person's style is not touched. An old rendering of one
-    character is left alone: it is also part of other words (「米」 in 「米飯」), and a single character is not matched
-    anywhere else in the program either. Returns old → new (what was replaced)."""
+    character is also part of other words (「米」 in 「米飯」): it is replaced only where it stands alone in quotes in a
+    text that also has the source form. Returns old → new (what naming changed)."""
     style = load_style(conn, book_id)
-    if not style.auto or not style.voices:
+    if not style.auto or not (style.voices or style.rules):
         return {}
     now = names_seen(conn, book_id)
-    changed = {old: now[ja] for ja, old in seen.items() if len(old) >= 2 and now.get(ja) and now[ja] != old}
-    if not changed:
+    moved = [(ja, old, now[ja]) for ja, old in seen.items() if now.get(ja) and now[ja] != old]
+    if not moved:
         return {}
+    whole = {old: new for _, old, new in moved if len(old) >= 2}
     # one pass, longest first: a new name that contains an old one is not replaced twice
-    old = re.compile("|".join(re.escape(o) for o in sorted(changed, key=len, reverse=True)))
+    pattern = re.compile("|".join(re.escape(o) for o in sorted(whole, key=len, reverse=True))) if whole else None
 
-    def renamed(voices: dict[str, str]) -> dict[str, str]:
-        return {who: old.sub(lambda m: changed[m.group(0)], text) for who, text in voices.items()}
+    def renamed(text: str) -> str:
+        out = pattern.sub(lambda m: whole[m.group(0)], text) if pattern else text
+        for ja, old, new in moved:
+            if len(old) == 1 and ja in text:
+                out = re.sub(f"(?<=[「『]){re.escape(old)}(?=[」』])", lambda _, new=new: new, out)  # type: ignore[misc]
+        return out
 
-    after = style.model_copy(update={"voices": renamed(style.voices), "volumes": {
-        b: v.model_copy(update={"voices": renamed(v.voices)}) for b, v in style.volumes.items()}})
+    def both(x: Any) -> Any:
+        return x.model_copy(update={"voices": {who: renamed(t) for who, t in x.voices.items()},
+                                    "rules": [renamed(t) for t in x.rules]})
+
+    after = both(style).model_copy(update={"volumes": {b: both(v) for b, v in style.volumes.items()}})
     if after != style:
         save_style(conn, book_id, after)
-    return changed
+    return {old: new for _, old, new in moved}

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..analysis.split_read import call_in_parts
-from ..config import Config
+from ..config import CROSS_FIX_CHECK, Config, cross_compares
 from ..errors import FatalAPIError, LLMError, ModelOutputError
 from ..llm.prompt_loader import load_prompt
 from ..llm.schemas import FixCheck, FixCheckOutput, ReviewOutput
@@ -625,6 +625,26 @@ def _settle_fixes(orch: Any, fixes: list[WrittenFix], stats: dict[str, int], *, 
                                  for x in fixes]) if checking else {}
     if checking:
         orch.fix_checks_asked.update(x.tid for x in fixes)
+        _record_checks(orch, fixes, checks, "check")
+    _settle(orch, fixes, checks, word_flags, stats, again=again)
+
+
+def _record_checks(orch: Any, fixes: list[WrittenFix], checks: dict[str, FixCheck], key: str) -> None:
+    """What the check said of each fix, kept with the fix (``fix_json``): ``check``, or ``second`` (ADR-130)."""
+    with orch.lock, Transaction(orch.conn):
+        for x in fixes:
+            row = orch.conn.execute("SELECT fix_json FROM translations WHERE id=?", (x.tid,)).fetchone()
+            if (c := checks.get(x.row["id"])) is None or row is None or row[0] is None:
+                continue
+            rec = {**json.loads(row[0]), key: c.model_dump(include={"verdict", "new_error", "reason"})}
+            orch.conn.execute("UPDATE translations SET fix_json=? WHERE id=?",
+                              (json.dumps(rec, ensure_ascii=False), x.tid))
+
+
+def _settle(orch: Any, fixes: list[WrittenFix], checks: dict[str, FixCheck], word_flags: dict[str, list[Finding]],
+            stats: dict[str, int], *, again: bool) -> None:
+    """Each fix by its answer (``_settle_fixes``)."""
+    checking = orch.cfg.review.fix_check
     with orch.lock, Transaction(orch.conn):
         for x in fixes:
             uid, tid, mark = x.row["id"], x.tid, x.mark
@@ -697,7 +717,6 @@ def check_waiting_fixes(orch: Any, unit_ids: set[str] | None = None) -> dict[str
     stats = new_stats(asked=0, unrecorded=0)
     if not orch.cfg.review.fix_check:
         return stats
-    from ..exporter import exported_text
 
     conn: sqlite3.Connection = orch.conn
     with orch.lock:
@@ -716,16 +735,82 @@ def check_waiting_fixes(orch: Any, unit_ids: set[str] | None = None) -> dict[str
             if t["fix_json"] is None:
                 stats["unrecorded"] += 1
                 continue
-            rec = json.loads(t["fix_json"])
-            row = conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
-            old = conn.execute("SELECT * FROM translations WHERE id=?",
-                               (rec["before_id"],)).fetchone() if rec["before_id"] is not None else None
-            fixes.append(WrittenFix(
-                row, t["id"], t["mark"], t["run_id"], old, rec["before"],
-                exported_text(t["text"], t["translator_note"], "needs_review"), rec["issues"],
-                [Finding(f["type"], f["severity"], f["evidence"], uid) for f in rec["findings"]]))
+            fixes.append(_recorded_fix(conn, t))
     stats["asked"] += len(fixes)
     _settle_fixes(orch, fixes, stats, again=True)
+    return stats
+
+
+def _recorded_fix(conn: sqlite3.Connection, t: sqlite3.Row) -> WrittenFix:
+    """A fix as it was written, from its record (``t``: its translation row, with ``mark`` its ``fix_…`` finding)."""
+    from ..exporter import exported_text
+
+    rec = json.loads(t["fix_json"])
+    row = conn.execute("SELECT * FROM units WHERE id=?", (t["unit_id"],)).fetchone()
+    old = conn.execute("SELECT * FROM translations WHERE id=?",
+                       (rec["before_id"],)).fetchone() if rec["before_id"] is not None else None
+    return WrittenFix(row, t["id"], t["mark"], t["run_id"], old, rec["before"],
+                      exported_text(t["text"], t["translator_note"], "needs_review"), rec["issues"],
+                      [Finding(f["type"], f["severity"], f["evidence"], t["unit_id"]) for f in rec["findings"]])
+
+
+def settle_disputes(orch: Any) -> dict[str, int]:
+    """ADR-130: the comparing model found an error, the fix check (the run's model) did not take the correction. Two
+    readings of the source disagree, and the check is not the better reader: the comparing model, told what the check
+    objected, reads the source once more and has the last word. Asked together at the end of the pass, once for each
+    fix. ``fixed``: the correction is the book's after all; ``issue_invalid``: it agrees, the old text stays;
+    anything else leaves the texts as they are, with what was found open for a person."""
+    stats = {"disputed": 0, "taken": 0, "agreed": 0, "left": 0}
+    if not orch.cfg.review.fix_check or not cross_compares(orch.cfg):
+        return stats
+    conn: sqlite3.Connection = orch.conn
+    with orch.lock:
+        best = latest_texts(conn, orch.book.id)
+        found: dict[str, tuple[WrittenFix, dict[str, Any], str]] = {}
+        for t in conn.execute(
+                "SELECT t.*, (SELECT MAX(f.id) FROM qa_findings f WHERE f.translation_id=t.id AND f.unit_id=t.unit_id "
+                "AND f.type LIKE 'fix_%') AS mark FROM translations t JOIN units u ON u.id=t.unit_id WHERE u.book_id=? "
+                "AND t.status IN ('unneeded_fix','rejected_fix','needs_review') AND t.fix_json IS NOT NULL "
+                "ORDER BY u.ordinal, t.id", (orch.book.id,)).fetchall():
+            rec = json.loads(t["fix_json"])
+            first, now = rec.get("check"), best.get(t["unit_id"])
+            if first is None or "second" in rec or (first["verdict"] == "fixed" and not first["new_error"].strip()):
+                continue
+            # a newer text (another fix, a person's) is the book's now: this one is history
+            if now is None or now["id"] != (t["id"] if t["status"] == "needs_review" else rec["before_id"]):
+                continue
+            if any(str(i.get("issue_type", "")).startswith("proofread_") for i in rec["issues"]):
+                found[t["unit_id"]] = (_recorded_fix(conn, t), first, t["status"])
+    if not found:
+        return stats
+    fixes = [x for x, _, _ in found.values()]
+    flags = {x.row["id"]: [f for f in x.findings if f.type in CONFIRM_RULES and f.severity in ("high", "error")]
+             for x in fixes}
+    checks = _check_fixes(orch, [(x.row, x.before, x.after, x.issues, flags[x.row["id"]]) for x in fixes],
+                          first={u: c for u, (_, c, _) in found.items()})
+    _record_checks(orch, fixes, checks, "second")
+    stats["disputed"] = len(fixes)
+    for uid, c in checks.items():
+        if c.verdict == "issue_invalid":  # the old text stays: what is wrong with the new one no longer matters
+            checks[uid] = c.model_copy(update={"new_error": ""})
+    settled: list[WrittenFix] = []
+    with orch.lock, Transaction(conn):
+        for x in fixes:
+            uid = x.row["id"]
+            outcome = fix_outcome(checks.get(uid), program_high=worst(
+                f for f in x.findings if f not in flags[uid]) == "high")
+            fids = [i["finding_id"] for i in x.issues if i.get("finding_id")]
+            if outcome in ("fixed", "issue_invalid"):  # as if just written, then settled by this answer
+                conn.execute("UPDATE translations SET status='needs_review' WHERE id=?", (x.tid,))
+                conn.executemany("UPDATE qa_findings SET status='open' WHERE id=?", [(f,) for f in fids + [x.mark] if f])
+                settled.append(x)
+                stats["taken" if outcome == "fixed" else "agreed"] += 1
+                continue
+            stats["left"] += 1
+            if outcome in ("still_wrong", "regressed"):  # the error stands and neither text is right
+                conn.executemany("UPDATE qa_findings SET status='open' WHERE id=? AND status='dismissed_by_check'",
+                                 [(f,) for f in fids])
+    _settle(orch, settled, checks, flags, new_stats(), again=True)
     return stats
 
 def _record_conflicts(orch: Any, tids: dict[str, int], feedback: dict[str, list[dict[str, Any]]],
@@ -813,14 +898,19 @@ def _claim(x: dict[str, Any]) -> str:
     """An issue as the fix check reads it: the kind only for a claim about the source; otherwise what the finder
     said and suggested (``proofread_expression`` too: how the Chinese reads is not a claim about the source) — without
     the instructions written for the translator (``proofread.FIX_NOTE``, ``proofread.FIX_NOTE_EXPRESSION``,
-    ``reader.FIX_NOTE``, ``false_friends.FIX_NOTE``), which are not a suggestion."""
-    from ..analysis import false_friends, proofread, reader
+    ``reader.FIX_NOTE``, ``false_friends.FIX_NOTE``, ``consistency.FIX_NOTE``), which are not a suggestion."""
+    kind = str(x.get("issue_type", ""))
+    return f"{kind}（只給類別；請自己對照原文判斷）" if kind in SOURCE_CLAIMS else _said(x)
+
+
+def _said(x: dict[str, Any]) -> str:
+    """What the finder said and suggested."""
+    from ..analysis import consistency, false_friends, proofread, reader
 
     kind = str(x.get("issue_type", ""))
-    if kind in SOURCE_CLAIMS:
-        return f"{kind}（只給類別；請自己對照原文判斷）"
     suggestion = str(x.get("suggestion", ""))
-    for note in (proofread.FIX_NOTE, proofread.FIX_NOTE_EXPRESSION, reader.FIX_NOTE, false_friends.FIX_NOTE):
+    for note in (proofread.FIX_NOTE, proofread.FIX_NOTE_EXPRESSION, reader.FIX_NOTE, false_friends.FIX_NOTE,
+                 consistency.FIX_NOTE):
         suggestion = suggestion.replace(note, "")
     suggestion = suggestion.strip()
     return (f"{kind}: {x.get('evidence', '')}" + (f" → {suggestion}" if suggestion else ""))[:500]
@@ -860,11 +950,13 @@ def _fix_chunks(orch: Any, fixes: list[FixItem]) -> list[list[FixItem]]:
     return out
 
 
-def _check_fixes(orch: Any, fixes: list[FixItem]) -> dict[str, FixCheck]:
+def _check_fixes(orch: Any, fixes: list[FixItem], *, first: dict[str, dict[str, Any]] | None = None
+                 ) -> dict[str, FixCheck]:
     """One look per fix, against the source: did the new text fix what was found? A fix the check did not answer for
     (its request failed after the empty answers asked again, or the answer left it out) is sent once more on its own,
     as proofreading does with a paragraph left without a verdict (ADR-089, ADR-100); one the content filter refused is
-    not. Units still without an answer are missing from the result and stay open."""
+    not. Units still without an answer are missing from the result and stay open. ``first``: what the fix check said
+    of these fixes, put to the comparing model (``settle_disputes``)."""
     out: dict[str, FixCheck] = {}
     if not fixes:
         return out
@@ -872,7 +964,7 @@ def _check_fixes(orch: Any, fixes: list[FixItem]) -> dict[str, FixCheck]:
     again: list[FixItem] = []
     failures: list[tuple[int | None, list[str]]] = []
     for chunk in _fix_chunks(orch, fixes):
-        left, failed = _ask_fix_checks(orch, prompt, chunk, out)
+        left, failed = _ask_fix_checks(orch, prompt, chunk, out, first=first)
         if failed is not None:
             failures.append((failed, [r["id"] for r, *_ in chunk]))
         # a lone fix whose request failed would be the same request again: only a part of a larger one, or a fix
@@ -881,7 +973,7 @@ def _check_fixes(orch: Any, fixes: list[FixItem]) -> dict[str, FixCheck]:
     if again:
         orch.log(f"  fix check: {len(again)} fix(es) without an answer, each asked once more on its own")
     for x in again:
-        _ask_fix_checks(orch, prompt, [x], out, retry=True)
+        _ask_fix_checks(orch, prompt, [x], out, retry=True, first=first)
     with orch.lock:  # a failed request whose fixes were all answered on their own lost nothing
         orch.conn.executemany("UPDATE qa_findings SET status='resolved' WHERE id=? AND status='open'",
                               [(fid,) for fid, units in failures if fid and all(u in out for u in units)])
@@ -889,7 +981,8 @@ def _check_fixes(orch: Any, fixes: list[FixItem]) -> dict[str, FixCheck]:
 
 
 def _ask_fix_checks(orch: Any, prompt: Any, chunk: list[FixItem], out: dict[str, FixCheck], *,
-                    retry: bool = False) -> tuple[list[FixItem], int | None]:
+                    retry: bool = False, first: dict[str, dict[str, Any]] | None = None
+                    ) -> tuple[list[FixItem], int | None]:
     """One fix check request about ``chunk`` (halved when the content filter refuses it); the answers go into
     ``out``. Returns the fixes asked but not answered (not the refused ones), and the ``fix_check_failed`` finding
     when the request failed."""
@@ -898,15 +991,18 @@ def _ask_fix_checks(orch: Any, prompt: Any, chunk: list[FixItem], out: dict[str,
     from ..memory.retrieval import unit_actions
 
     conn: sqlite3.Connection = orch.conn
+    stage = CROSS_FIX_CHECK if first else "fix_check"
     with orch.lock:
         items = []
         actions = unit_actions(conn, orch.book.id, [r["id"] for r, *_ in chunk])
         for r, before, after, issues, flags in chunk:
             item: dict[str, Any] = {
                 "unit_id": r["id"], "source": r["source_text"], "before": before, "after": after,
-                "issues": [_claim(x) for x in issues],
+                "issues": [_said(x) if first else _claim(x) for x in issues],
                 # as far as review and the retranslation see, with the current text and who speaks
                 "around": _surroundings(conn, orch.book.id, [r])}
+            if first:
+                item["first_check"] = first[r["id"]]
             if flags:
                 item["program_flags"] = [{"rule": f.type, "evidence": f.evidence[:200]} for f in flags]
             if lines := _lines(conn, r["id"]):  # 你／妳 and who-did-what issues need who speaks to whom
@@ -939,12 +1035,12 @@ def _ask_fix_checks(orch: Any, prompt: Any, chunk: list[FixItem], out: dict[str,
         # is judged against the same card it was found with
         payload["characters"] = [{k: v for k, v in c.items() if k in ("name", "ja", "gender", "narrator", "voice",
                                                                       "habits")} for c in cast]
-    est = orch._estimate(payload, 200 * len(items), "fix_check")
+    est = orch._estimate(payload, 200 * len(items), stage)
     orch.check_budget(est)  # out of budget: the run stops; the new texts stay needs_review and the issues open
 
     def ask(pl: dict[str, Any], est: float = est) -> Any:
-        return call_structured(orch.client, orch.recorder, stage="fix_check", model=orch.model_for("fix_check"),
-                               prompt=prompt, payload=pl, mode=orch.mode_for(orch.model_for("fix_check")), cfg=orch.cfg,
+        return call_structured(orch.client, orch.recorder, stage=stage, model=orch.model_for(stage),
+                               prompt=prompt, payload=pl, mode=orch.mode_for(orch.model_for(stage)), cfg=orch.cfg,
                                unit_ids=[x["unit_id"] for x in pl["items"]], est_cost=est, on_downgrade=orch._note)[0]
 
     blocked: list[str] = []
