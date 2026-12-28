@@ -315,21 +315,30 @@ def test_a_name_naming_changes_after_the_house_style_is_changed_in_its_voices_to
     assert f"叫對方「{picked['zh']}新」" in voices and voices.count(picked["zh"]) == 1
 
 
-def test_a_one_character_old_name_is_not_replaced_in_the_voices(conn, cfg, fixtures):
-    """(d) after 2.12: a rendering of one character is also part of other words (「米」 in 「米飯」); like every name
-    match in the program, a single character is not matched, so it is left as it is."""
+def test_a_name_naming_changed_is_changed_in_the_rules_and_voices_alike(conn, cfg, fixtures):
+    """ADR-130: the style is asked not to write renderings of names; where it did, the translator must not be told two.
+    A rendering of one character is also part of other words (「米」 in 「米飯」): only the one quoted by itself, in a
+    text that has the source form, is the name."""
     from ncte.analysis.house_style import follow_renames
+    from ncte.memory.style import VolumeStyle
 
     book, _, _ = run_book(conn, cfg, fixtures["basic"], FakeLLM(responders=RESPONDERS), mode="context")
     rows = conn.execute("SELECT source_term FROM glossary WHERE book_id=? ORDER BY id LIMIT 2", (book.id,)).fetchall()
-    assert len(rows) == 2
     short_ja, long_ja = rows[0][0], rows[1][0]
     conn.execute("UPDATE glossary SET target_term='新名' WHERE book_id=? AND source_term=?", (book.id, short_ja))
     conn.execute("UPDATE glossary SET target_term='長新名' WHERE book_id=? AND source_term=?", (book.id, long_ja))
-    save_style(conn, book.id, SeriesStyle(voices={"ミナ": "米飯很好吃；叫對方「舊名字」"}, auto=True))
-    changed = follow_renames(conn, book.id, {short_ja: "米", long_ja: "舊名字"})
-    assert changed == {"舊名字": "長新名"}
-    assert load_style(conn, book.id).voices == {"ミナ": "米飯很好吃；叫對方「長新名」"}
+    rules = [f"「{short_ja}」譯為「米」，米飯照譯", "「米」是主食", f"「{long_ja}」譯為「舊名字」"]
+    want = [f"「{short_ja}」譯為「新名」，米飯照譯", "「米」是主食", f"「{long_ja}」譯為「長新名」"]
+    voices = {"ミナ": "米飯很好吃；叫對方「舊名字」"}
+    seen = {short_ja: "米", long_ja: "舊名字"}
+    save_style(conn, book.id, SeriesStyle(rules=rules, voices=voices, auto=True,
+                                          volumes={book.id: VolumeStyle(rules=rules, voices=voices)}))
+    assert follow_renames(conn, book.id, seen) == {"米": "新名", "舊名字": "長新名"}
+    style = load_style(conn, book.id)
+    assert style.rules == style.volumes[book.id].rules == want
+    assert style.voices == style.volumes[book.id].voices == {"ミナ": "米飯很好吃；叫對方「長新名」"}
+    save_style(conn, book.id, SeriesStyle(rules=rules, voices=voices, auto=False))  # a person's: left alone
+    assert follow_renames(conn, book.id, seen) == {} and load_style(conn, book.id).rules == rules
 
 
 def test_read_through_is_stored_with_the_first_paragraph_of_each_request(conn, cfg, fixtures):

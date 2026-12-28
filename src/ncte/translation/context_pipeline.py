@@ -1005,7 +1005,7 @@ class ContextOrchestrator(Orchestrator):
 
     def style_follows_naming(self) -> dict[str, str]:
         """After naming: a name the house style wrote as it was then, rendered differently now, is replaced in the
-        style's voices (2.12). What it saw is then the current glossary, so a resumed run does not replace again."""
+        style's rules and voices (2.12, ADR-130). What it saw is then the current glossary, so a resumed run does not replace again."""
         from ..analysis import house_style
 
         job = self._job("house_style", self.book.id)
@@ -1318,6 +1318,11 @@ class ContextOrchestrator(Orchestrator):
             if record_job:  # the next pass begins: a run stopped now starts it again on resume, not the one before
                 self._set_job("proofread", self.book.id, "running", None, {**saved, "pass": k, "passes": done})
             self.log(f"proofreading pass {k - 1} of {n}: {done[-1]}; pass {k} checks the whole current translation")
+        if not self._stop_reason:  # corrections the fix check refused: the comparing model's last word (ADR-130)
+            from .review import settle_disputes
+
+            if (second := settle_disputes(self))["disputed"]:
+                self.log(f"proofreading: corrections the fix check refused, read once more: {second}")
         if n > 1:
             passes = [*done, _one_pass(stats)]
             stats = {**_added_up(passes), **({"since_translation_id": since} if since is not None else {}),

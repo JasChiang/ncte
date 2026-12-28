@@ -212,6 +212,67 @@ def test_a_pass_on_another_companys_model_compares_only_where_measured(conn, sma
         assert reasoning_setting(small, "proofread:cross") == "medium" != reasoning_setting(small, "proofread")
 
 
+@pytest.mark.parametrize(("second", "error", "book_text", "finding"), [
+    ("fixed", "", "after", "resolved"),  # the correction was right: it is the book's
+    ("issue_invalid", "", "before", "dismissed_by_check"),  # the comparing model agrees with the check
+    ("issue_invalid", "修正多了主詞", "before", "dismissed_by_check"),
+    ("still_wrong", "", "before", "open"),  # the error stands and the correction is not right either: for a person
+    ("undecided", "", "before", "dismissed_by_check"), ("fixed", "多了原文沒有的", "before", "open")])
+def test_a_correction_the_fix_check_refused_is_read_once_more_by_the_comparing_model(
+        conn, small, fixtures, second, error, book_text, finding):
+    """ADR-130: two readings of the source disagree; the comparing model, told what the check objected, decides."""
+    small.review.cross_proofread_model = "claude/opus"
+    b, checks = Book(), []
+
+    def proofread(payload, req):
+        b.flag = b.flag or {payload["paragraphs"][0]["unit_id"]}
+        return b.__class__.proofread(b, payload, req)
+
+    def fix_check(payload, req):
+        checks.append((req.stage, req.model, payload["items"]))
+        cross = req.stage == "fix_check:cross"
+        return {"checks": [{"unit_id": x["unit_id"], "gist": "g", "verdict": second if cross else "issue_invalid",
+                            "new_error": error if cross else "", "reason": "原文沒有寫主詞"} for x in payload["items"]]}
+
+    client = FakeLLM(responders={**RESPONDERS, "chinese_read": b.chinese_read, "proofread": proofread,
+                                 "fix_check": fix_check})
+    client.models = [*client.models, "claude/opus"]
+    book, rid, opts = start_run(conn, small, fixtures["basic"], client, mode="context")
+    orch = orchestrator_for(conn, small, book, rid, opts, client)
+    orch.run()
+    [uid] = b.flag
+    [(_, own, _)] = [c for c in checks if c[0] == "fix_check" and any(x["unit_id"] == uid for x in c[2])]
+    [(_, model, [item])] = [c for c in checks if c[0] == "fix_check:cross"]  # once, with the refused one only
+    assert model == "claude/opus" != own and item["unit_id"] == uid
+    assert item["first_check"] == {"verdict": "issue_invalid", "new_error": "", "reason": "原文沒有寫主詞"}
+    assert "讀者會接到別人身上" in item["issues"][0]  # what the finder said, not only its kind
+    from ncte.translation.cache import latest_texts
+
+    assert latest_texts(conn, book.id)[uid]["text"] == item[book_text]
+    assert {r[0] for r in conn.execute("SELECT status FROM qa_findings WHERE unit_id=? AND type='review:proofread_meaning'",
+                                       (uid,))} == {finding}
+    from ncte.translation.review import settle_disputes
+
+    assert settle_disputes(orch)["disputed"] == 0  # asked once for each fix
+
+
+def test_without_a_comparing_model_the_fix_check_has_the_last_word(conn, small, fixtures):
+    b, stages = Book(), []
+
+    def proofread(payload, req):
+        b.flag = b.flag or {payload["paragraphs"][0]["unit_id"]}
+        return b.__class__.proofread(b, payload, req)
+
+    def fix_check(payload, req):
+        stages.append(req.stage)
+        return {"checks": [{"unit_id": x["unit_id"], "gist": "g", "verdict": "issue_invalid", "new_error": "",
+                            "reason": "r"} for x in payload["items"]]}
+
+    run_book(conn, small, fixtures["basic"], FakeLLM(responders={
+        **RESPONDERS, "chinese_read": b.chinese_read, "proofread": proofread, "fix_check": fix_check}), mode="context")
+    assert stages and set(stages) == {"fix_check"}
+
+
 def test_it_is_on_only_for_agy_unless_chosen(tmp_path):
     from ncte.agent import runner
 

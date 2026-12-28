@@ -115,7 +115,7 @@ def test_single_character_name_needs_a_decision(conn, cfg, fixtures, low_thresho
     assert [p["chosen_zh"] for p in naming.pending(conn, book.id)] == ["凱"]
 
 
-def test_no_pause_takes_a_two_character_alternative_for_a_lone_character(conn, cfg, fixtures, low_thresholds):
+def test_a_lone_character_the_model_chose_is_kept(conn, cfg, fixtures, low_thresholds):
     def one_char(payload, req):
         return {"names": [{"ref": "カイト", "zh": "凱", "reason": "簡短",
                            "alternatives": [{"zh": "海斗", "reason": "音譯"}]}], "address": []}
@@ -123,7 +123,8 @@ def test_no_pause_takes_a_two_character_alternative_for_a_lone_character(conn, c
     fake = FakeLLM(responders={**RESPONDERS, "naming": one_char})
     book, _, s = run_book(conn, cfg, fixtures["basic"], fake, mode="context")  # default: no pause
     assert s.status == "completed"
-    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='カイト'").fetchone()[0] == "海斗"
+    # the model was asked to read it in a sentence first: the program does not choose for it (ADR-130)
+    assert conn.execute("SELECT target_term FROM glossary WHERE source_term='カイト'").fetchone()[0] == "凱"
 
 
 def test_human_renderings_are_not_proposed_or_overwritten(conn, cfg, fixtures, low_thresholds):
