@@ -39,36 +39,28 @@ def _setup_db(tmp_path: Path):
     return conn
 
 
-def test_is_descriptive_name():
-    for desc in (
-        "流れるような黒髪の女性",
-        "眼鏡を掛けた明るい茶髪の青年",
-        "一人の貴族",
-        "近くの職員",
-        "年配の給仕",
-        "すれ違った騎士",
-        "外に居る者",
-        "十数名の騎士",
-    ):
-        assert repo.is_descriptive_name(desc), desc
-    for proper in (
-        "星野ミナ",
-        "カイル・ヴァイス",
-        "クリス",
-        "学院長",
-        "村長",
-        "母親",
-        "執事",
-        "（敘述者）",
-    ):
-        assert not repo.is_descriptive_name(proper), proper
+def _card(conn, ja: str, zh: str, *, kind: str, aliases: list[str] | None = None, at: int = 1) -> str:
+    """A card as the reading makes it: ``kind`` is what the model said the words are (``name_kind``)."""
+    cid, _ = repo.upsert_character(conn, "b1", ja, name_zh=zh, aliases=aliases or [], unit_id=f"u{at}", ordinal=at,
+                                   origin="scene_analysis")
+    conn.execute("UPDATE characters SET name_kind=? WHERE id=?", (kind, cid))
+    return cid
+
+
+def test_whether_words_describe_someone_is_the_models_answer(tmp_path: Path):
+    """ADR-128: no list of role words in the program. The same words are a description or a name as the reading said;
+    a card without an answer is taken as named."""
+    conn = _setup_db(tmp_path)
+    for kind, is_described in (("description", True), ("common", True), ("title", False), ("name", False),
+                               ("nickname", False), (None, False)):
+        cid = _card(conn, "庭の番人", "庭院的看守", kind=kind)
+        assert repo.described(conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()) is is_described
+    conn.close()
 
 
 def test_promote_character_name_is_spoiler_safe(tmp_path: Path):
     conn = _setup_db(tmp_path)
-    cid, _ = repo.upsert_character(
-        conn, "b1", "黒髪の女性", name_zh="黑髮女性", aliases=[], unit_id="u1", ordinal=1, origin="scene_analysis"
-    )
+    cid = _card(conn, "黒髪の女性", "黑髮女性", kind="description")
     repo.ensure_glossary(conn, "b1", "黒髪の女性", "黑髮女性", category="character", origin="memory_update", first_unit_id="u1")
     repo.ensure_glossary(conn, "b1", "クリス・ヴァイス", "克莉絲·維斯", category="character", origin="memory_update", first_unit_id="u2")
     conn.execute(
@@ -97,16 +89,15 @@ def test_promote_character_name_is_spoiler_safe(tmp_path: Path):
 
 def test_promote_descriptive_cards_from_naming(tmp_path: Path):
     conn = _setup_db(tmp_path)
-    cid, _ = repo.upsert_character(
-        conn, "b1", "流れるような黒髪の女性", name_zh="柔順黑髮的女性",
-        aliases=["クリス・ヴァイス", "クリス先生", "クリス"], unit_id="u1", ordinal=1, origin="scene_analysis",
-    )
+    cid = _card(conn, "流れるような黒髪の女性", "柔順黑髮的女性", kind="description",
+                aliases=["クリス・ヴァイス", "クリス先生", "クリス"])
     repo.ensure_glossary(conn, "b1", "クリス・ヴァイス", "克莉絲·維斯", category="character", origin="memory_update", first_unit_id="u2")
     repo.ensure_glossary(conn, "b1", "クリス先生", "克莉絲老師", category="character", origin="memory_update", first_unit_id="u2")
     assert promote_descriptive_cards(conn, "b1") == 1
-    row = conn.execute("SELECT canonical_name, display_name_zh FROM characters WHERE id=?", (cid,)).fetchone()
+    row = conn.execute("SELECT * FROM characters WHERE id=?", (cid,)).fetchone()
     assert row["canonical_name"] == "クリス・ヴァイス"
     assert row["display_name_zh"] == "克莉絲·維斯"
+    assert row["name_kind"] == "name" and promote_descriptive_cards(conn, "b1") == 0  # a name from here on
     conn.close()
 
 
@@ -211,24 +202,12 @@ def test_relations_apply_collapses_zero_line_descriptive_same_person(tmp_path: P
 
     conn = _setup_db(tmp_path)
     # 0-utterance descriptive card introduced at ordinal 1
-    cid_desc, _ = repo.upsert_character(
-        conn, "b1", "流れるような黒髪の女性", name_zh="飄逸黑髮的女性", aliases=[],
-        unit_id="u1", ordinal=1, origin="scene_analysis",
-    )
+    cid_desc = _card(conn, "流れるような黒髪の女性", "飄逸黑髮的女性", kind="description")
     # Named card revealed at ordinal 2
-    cid_real, _ = repo.upsert_character(
-        conn, "b1", "クリス・ヴァイス", name_zh="克莉絲·維斯", aliases=[],
-        unit_id="u2", ordinal=2, origin="scene_analysis",
-    )
+    cid_real = _card(conn, "クリス・ヴァイス", "克莉絲·維斯", kind="name", at=2)
     # Active dual-identity card WITH spoken lines must NOT be auto-merged
-    cid_active, _ = repo.upsert_character(
-        conn, "b1", "仮面を付けた青年", name_zh="戴面具的青年", aliases=[],
-        unit_id="u1", ordinal=1, origin="scene_analysis",
-    )
-    cid_real2, _ = repo.upsert_character(
-        conn, "b1", "カイル・ナイト", name_zh="凱爾·奈特", aliases=[],
-        unit_id="u2", ordinal=2, origin="scene_analysis",
-    )
+    cid_active = _card(conn, "仮面を付けた青年", "戴面具的青年", kind="description")
+    cid_real2 = _card(conn, "カイル・ナイト", "凱爾·奈特", kind="name", at=2)
     conn.execute(
         "INSERT INTO utterances(id, book_id, unit_id, scene_id, quote_index, quote_start, quote_end, quote_text, "
         "speaker_id_nullable, status, resolution_source, updated_at) "
@@ -290,11 +269,11 @@ def test_build_relations_hides_unrelated_nameless_extras_by_default(tmp_path: Pa
         "'星野ミナとリリア・ヴァイスとすれ違った騎士と兵士たちと貴族たちがいた。', "
         "'星野ミナとリリア・ヴァイスとすれ違った騎士と兵士たちと貴族たちがいた。', '{}', 0, 1, 'h4', 's1')"
     )
-    cid_main, _ = repo.upsert_character(conn, "b1", "星野ミナ", name_zh="星野米娜", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
-    cid_iso, _ = repo.upsert_character(conn, "b1", "リリア・ヴァイス", name_zh="莉莉亞·維斯", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
-    cid_extra, _ = repo.upsert_character(conn, "b1", "すれ違った騎士", name_zh="擦身而過的騎士", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
-    cid_crowd, _ = repo.upsert_character(conn, "b1", "兵士たち", name_zh="士兵們", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
-    cid_rel_extra, _ = repo.upsert_character(conn, "b1", "貴族たち", name_zh="貴族們", aliases=[], unit_id="u4", ordinal=4, origin="scene_analysis")
+    cid_main = _card(conn, "星野ミナ", "星野米娜", kind="name", at=4)
+    cid_iso = _card(conn, "リリア・ヴァイス", "莉莉亞·維斯", kind="name", at=4)
+    cid_extra = _card(conn, "すれ違った騎士", "擦身而過的騎士", kind="description", at=4)
+    cid_crowd = _card(conn, "兵士たち", "士兵們", kind="common", at=4)
+    cid_rel_extra = _card(conn, "貴族たち", "貴族們", kind="common", at=4)
     conn.execute(
         "INSERT INTO relations(book_id, a_id, b_id, relation_zh, a_is, b_is, kind, certainty, since_ordinal, "
         "fact_ids_json, reason, origin, created_at) VALUES ('b1', ?, ?, '同場', 'A', 'B', 'identity', 'explicit', 4, '[]', 'r', 'llm', '2026-01-01')",
