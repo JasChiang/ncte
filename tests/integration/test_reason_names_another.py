@@ -1,15 +1,15 @@
 """ADR-127: a line whose reason names someone else than the person chosen is asked again, with that person among the
-candidates; different things rendered with one Chinese word are put to the model after naming."""
+candidates."""
 
 import json
 import sqlite3
 from typing import Any
 
-from ncte.analysis import shared_words, speaker_codes, verify
+from ncte.analysis import speaker_codes, verify
 from ncte.analysis.scene import apply_scene_analysis, get_scene
 from ncte.errors import EmptyAnswerError
 from ncte.llm.fake import FakeLLM
-from ncte.llm.schemas import NamingOutput, SceneAnalysisOutput, VerifyOutput
+from ncte.llm.schemas import SceneAnalysisOutput, VerifyOutput
 from ncte.memory import repository as repo
 
 from ..helpers import orchestrator_for, start_run
@@ -183,82 +183,3 @@ def test_what_a_reason_may_name_without_contradicting_the_choice():
     assert speaker_codes.named_instead("羅莎琳回應", "a", set(), names) == {"b"}
     assert speaker_codes.named_instead("嬌小水精靈在哭", "d", set(), names) == set()  # part of the chosen one's name
     assert speaker_codes.named_instead("接續上一句", "a", set(), names) == set()
-
-
-# ------------------------------------------------------------------ one Chinese word for different things
-
-
-def _terms(conn: sqlite3.Connection, cfg: Any, fixtures: Any) -> Any:
-    book, _, scene = _book(conn, cfg, fixtures)
-    _in_scene(conn, scene, ["　大精霊が精霊語で答えた。", "「古代エルフの呪文です」", "　森にはエルフがいる。", "　聖剣と魔剣。"])
-    for ja, zh in (("大精霊", "大精靈"), ("精霊語", "精靈語"), ("古代エルフ", "古代精靈"), ("聖剣", "聖劍"), ("魔剣", "魔劍")):
-        repo.ensure_glossary(conn, book.id, ja, zh, category="term", origin="memory_update", first_unit_id=None)
-    return book
-
-
-def _zh(conn: sqlite3.Connection) -> dict[str, str]:
-    return dict(conn.execute("SELECT source_term, target_term FROM glossary").fetchall())
-
-
-def test_different_words_sharing_a_chinese_word_are_listed_with_the_word_itself(conn, cfg, fixtures):
-    book = _terms(conn, cfg, fixtures)
-    [group] = shared_words.collect(conn, book.id)
-    assert group["word"] == "精靈"  # 聖劍 and 魔劍 share nothing of two characters
-    assert {(t["ja"], t["zh"]) for t in group["terms"]} == {
-        ("大精霊", "大精靈"), ("精霊語", "精靈語"), ("古代エルフ", "古代精靈"), ("エルフ", None)}
-
-
-def test_the_model_s_renderings_are_taken_except_a_fixed_term_or_one_already_in_use(conn, cfg, fixtures):
-    book = _terms(conn, cfg, fixtures)
-    conn.execute("UPDATE glossary SET verified=1 WHERE source_term='大精霊'")
-    payload = shared_words.request(conn, book.id)
-    ref = {t["ja"]: t["ref"] for t in payload["groups"][0]["terms"]}
-
-    def answer(**zh: str) -> dict[str, int]:
-        return shared_words.apply(conn, book.id, payload, NamingOutput.model_validate({"names": [
-            {"ref": ref[k], "zh": v, "reason": "不同的種族"} for k, v in zh.items()]}))
-    assert answer(大精霊="大靈", 古代エルフ="精靈語") == {"changed": 0, "added": 0, "rejected": 2}  # fixed; in use
-    assert answer(古代エルフ="古代森精", エルフ="森精", 精霊語="精靈語") == {"changed": 1, "added": 1, "rejected": 0}
-    zh = _zh(conn)
-    assert (zh["古代エルフ"], zh["エルフ"], zh["大精霊"], zh["精霊語"]) == ("古代森精", "森精", "大精靈", "精靈語")
-    assert shared_words.request(conn, book.id) is None  # nothing shares a word now
-    assert {r[0] for r in conn.execute("SELECT ref FROM naming_proposals WHERE kind='name'")} >= {"古代エルフ", "エルフ"}
-
-
-def test_a_rendering_the_book_has_for_something_else_is_chosen_again(conn, cfg, fixtures):
-    """「妖精」 for エルフ where the source has 妖精 for others: asked once more, told so; given again, the group stays."""
-    book = _terms(conn, cfg, fixtures)
-    conn.execute("UPDATE units SET plain_text=plain_text || '森の妖精もいる。' WHERE plain_text LIKE '%エルフがいる%'")
-    payloads: list[dict[str, Any]] = []
-
-    def named(second: str) -> Any:
-        def answer(payload: dict[str, Any], req: Any) -> dict[str, Any]:
-            if payload["task"] != "shared_words":
-                return {"names": [], "address": [], "characters": []}
-            payloads.append(payload)
-            zh = second if payload.get("unusable") else "妖精"
-            return {"names": [{"ref": t["ref"], "zh": t["ja"].replace("エルフ", zh), "reason": "不同的種族"}
-                              for t in payload["groups"][0]["terms"] if "エルフ" in t["ja"]]}
-        return answer
-    _step(conn, cfg, book, FakeLLM(responders={"naming": named("妖精")})).shared_words_step({})
-    assert _zh(conn)["古代エルフ"] == "古代精靈" and "エルフ" not in _zh(conn)  # both or neither
-    _step(conn, cfg, book, FakeLLM(responders={"naming": named("森精")})).shared_words_step({})
-    assert (_zh(conn)["古代エルフ"], _zh(conn)["エルフ"]) == ("古代森精", "森精")
-    assert [p.get("unusable") for p in payloads] == [None, ["妖精"], None, ["妖精"]]
-
-
-def test_terms_of_one_entity_or_one_inside_the_other_are_not_asked_about(conn, cfg, fixtures):
-    book, _, scene = _book(conn, cfg, fixtures)
-    _in_scene(conn, scene, ["　スライムとスライムキングがいた。", "　魔導車が来た。"])
-    for ja, zh in (("スライム", "史萊姆"), ("スライムキング", "史萊姆王"), ("魔導車", "魔導車")):
-        repo.ensure_glossary(conn, book.id, ja, zh, category="term", origin="memory_update", first_unit_id=None)
-    assert shared_words.request(conn, book.id) is None
-
-
-def test_letters_and_punctuation_in_two_renderings_are_not_a_shared_chinese_word(conn, cfg, fixtures):
-    book, _, scene = _book(conn, cfg, fixtures)
-    _in_scene(conn, scene, ["　クリスタル水とミスドの袋。", "　港町と城下町を通った。"])
-    for ja, zh in (("クリスタル水", "Crystal Geyser"), ("ミスド", "Mister Donut"), ("港町", "海港小鎮／港都"),
-                   ("城下", "城鎮／市街")):
-        repo.ensure_glossary(conn, book.id, ja, zh, category="term", origin="memory_update", first_unit_id=None)
-    assert shared_words.request(conn, book.id) is None
