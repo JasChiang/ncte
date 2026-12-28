@@ -194,6 +194,9 @@ class ContextConfig(_Strict):
     # (found by string match) are put to the model, which says which ones read otherwise in Taiwan Chinese; those get
     # a glossary entry and their paragraphs go back to the translator
     false_friends: bool = True
+    # then, still before proofreading: recurring words the scenes rendered differently (found by counting strings) are
+    # put to the model, which says which are one thing under two names and where to change them (ADR-131)
+    consistency: bool = True
     # facts given with a fix in the "window" scope (``translation.fix_scope``): chosen for the fixed paragraphs and the
     # window around them
     fix_fact_quota: int = Field(4, ge=0, le=50)

@@ -270,7 +270,7 @@ class ContextOrchestrator(Orchestrator):
                 done = self.conn.execute("SELECT updated_at, checkpoint_json FROM jobs WHERE book_id=? AND stage=? AND "
                                          "target_id=? AND status='succeeded' ORDER BY id DESC LIMIT 1",
                                          (self.book.id, stage, self.book.id)).fetchone()
-                if done is not None and stage in ("proofread", "reader", "false_friends"):
+                if done is not None and stage in ("proofread", "reader", "false_friends", "consistency"):
                     # only what was translated since the book was last gone over whole
                     upto = json.loads(done["checkpoint_json"] or "{}").get("upto_translation_id")
                     if upto is not None:
@@ -297,6 +297,8 @@ class ContextOrchestrator(Orchestrator):
         if not self.opts.read_only:
             if self.cfg.context.false_friends and not self.opts.unit_ids:
                 add("false_friends", len(scene_ids) + 1)
+            if self.cfg.context.consistency and not self.opts.unit_ids:
+                add("consistency", len(scene_ids) + 1)
             if self.cfg.context.proofread and not self.opts.unit_ids:
                 add("proofread", len(scene_ids) + 1)
             if self.cfg.context.reader_pass and not self.opts.unit_ids:
@@ -359,7 +361,7 @@ class ContextOrchestrator(Orchestrator):
             with self.lock:
                 self.conn.execute("UPDATE qa_findings SET status='superseded' WHERE book_id=? AND type=? AND "
                                   "status='open' AND run_id!=?", (self.book.id, f"{stage}_blocked", self.run_id))
-        elif answered and stage != "false_friends" and self._translated_before():
+        elif answered and stage not in ("false_friends", "consistency") and self._translated_before():
             # the book's newest translation when they came: a paragraph translated after it had them
             self._finding(None, f"{stage}_after_translation", "low",
                           f"{answered} item(s) of {stage} were answered after the book was translated: the translation "
@@ -599,6 +601,8 @@ class ContextOrchestrator(Orchestrator):
             self.review_leftovers()
         if not self._stop_reason:
             self.false_friends_pass()  # the book's first translation is done: its same-form words, before proofreading
+        if not self._stop_reason:
+            self.consistency_pass()  # and one name for one thing over the whole book
         if not self._stop_reason:
             self.proofread_pass()  # against the source first; the reader then reads the corrected Chinese
         if not self._stop_reason:
@@ -1274,6 +1278,83 @@ class ContextOrchestrator(Orchestrator):
                               **({"since_translation_id": since} if since is not None else {})},
                        answered=None if only is None else len(words) - len(unasked), renew=since is None)
         self.log(f"same-form words: {stats}")
+        return stats
+
+    def consistency_pass(self, *, record_job: bool = True) -> dict[str, int]:
+        """After the first translation, with the whole book at hand (``analysis.consistency``, ADR-131): recurring
+        words the scenes rendered differently are put to the model, which says which are one thing under two names,
+        the name to keep and the places to change; those go back to the translator, each fix checked against the
+        source. Recorded as a job; a later run asks again only about words in what was translated since."""
+        from ..analysis import consistency as cs
+        from ..llm.schemas import ConsistencyOutput
+        from .review import in_conflict, new_stats
+
+        if not self.cfg.context.consistency or not self._step_due("consistency", record_job):
+            return {}
+        saved = self._begin_job("consistency") if record_job else {}
+        only = saved.pop("unasked_ids", None)  # resumed after a partial step: only the words it did not ask
+        since = saved.get("since_translation_id")
+        with self.lock:
+            words = cs.collect(self.conn, self.book.id, self._story_files())
+        if only is not None:
+            words = [w for w in words if w["ja"] in set(only)]
+        elif since is not None:
+            words = [w for w in words if any(p["tid"] > since for p in [*w["same"], *w["other"]])]
+        stats: dict[str, int] = {**new_stats(words=len(words), blocked=0, failed=0)} if only is None else \
+            {**saved, "failed": 0}
+        unasked: list[str] = []
+        results: list[tuple[ConsistencyOutput, dict[str, Any]]] = []
+        with self.lock:
+            groups = cs.requests(self.conn, self.book.id, words)
+        answers, cut = self._ask_groups("consistency", load_prompt("consistency"), [req for req, _ in groups], "words",
+                                        "one name for one thing")
+        if cut and self._paused("one name for one thing"):  # the answers so far are reused on resume
+            return stats
+        for (_req, lk), got in zip(groups, answers, strict=True):
+            if got is None:
+                continue
+            parsed, blocked, exc, failed = got
+            if blocked:  # refused again if asked again: a known limit, not left for a resume (ADR-102)
+                self._finding(None, "consistency_blocked", "low", "the content filter refused the recurring words "
+                              + "、".join(lk["_words"][r]["ja"] for r in blocked if r in lk["_words"])[:240])
+            if exc is not None:
+                self._finding(None, "consistency_failed", "medium", f"{len(failed)} word(s) not asked: {str(exc)[:260]}")
+                stats["failed"] += len(failed)
+                unasked += [lk["_words"][r]["ja"] for r in failed if r in lk["_words"]]
+            stats["blocked"] = stats.get("blocked", 0) + len(blocked)
+            if parsed is not None:
+                assert isinstance(parsed, ConsistencyOutput)
+                results.append((parsed, lk))
+        found: list[dict[str, Any]] = []
+        if results:
+            with self.lock:
+                counts, found = cs.apply(self.conn, self.book.id, results)
+            for k, v in counts.items():
+                stats[k] = stats.get(k, 0) + v
+            self.reload_glossary()  # the fixes are translated with the new entries
+        feedback: dict[str, list[dict[str, Any]]] = {}
+        conflicts = in_conflict(self, {h["unit_id"] for w in found for h in w["hits"]})
+        for w in found:
+            for h in w["hits"]:
+                if (h["unit_id"], f"review:{cs.ISSUE}") in conflicts:  # came back unchanged earlier in this run
+                    stats["conflict_skipped"] = stats.get("conflict_skipped", 0) + 1
+                    continue
+                stats["issues"] += 1
+                fid = self._finding(h["unit_id"], f"review:{cs.ISSUE}", "medium", f"{w['ja']}: 「{h['variant']}」 → "
+                                    f"「{w['use']}」 {w['reason'][:240]}", translation_id=h["tid"])
+                feedback.setdefault(h["unit_id"], []).append(
+                    {"issue_type": cs.ISSUE, "evidence": f"原文的「{w['ja']}」在這一段叫「{h['variant']}」，全書統一用"
+                     f"「{w['use']}」：{w['reason']}", "suggestion": f"{w['use']}\n{cs.FIX_NOTE}", "finding_id": fid})
+        if feedback:
+            self._fix_found(feedback, stats, side_by_side=True)
+            if self._paused("one name for one thing"):  # the places changed so far are no longer found on resume
+                return stats
+        upto = saved.get("upto_translation_id") if only is not None else None
+        self._end_step("consistency", stats, unasked, record_job,
+                       extra={"upto_translation_id": upto if upto is not None else self._last_translation_id(),
+                              **({"since_translation_id": since} if since is not None else {})},
+                       answered=None if only is None else len(words) - len(unasked), renew=since is None)
+        self.log(f"one name for one thing: {stats}")
         return stats
 
     def proofread_pass(self, *, record_job: bool = True) -> dict[str, Any]:

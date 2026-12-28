@@ -26,7 +26,7 @@ EPUBCheck 測試會在找到 `epubcheck`（PATH）、`EPUBCHECK_JAR` 或 `worksp
 - `llm/` 介面、OpenRouter／fal adapter、Claude 方案（`claude_cli`：每個請求一次 `claude -p`）、本機伺服器（`local`：自己套模板關思考、grammar；`routing`：步驟模型依 `claude/`、`local/` 前綴分流）、FakeLLM、schema、prompt 載入、費用
 - `agent/` agent 逐題回答：任務佇列、背景引擎、MCP 伺服器（`ncte agent …`、`ncte mcp`；skill 在 `skills/ncte-translate`）
 - `translation/` orchestrator（jobs/預算/續譯；context 模式先讀再翻：讀 → 定名 → 翻）、translator（對齊/QA/切批）、context builder、dry-run、目次跟著章節標題（headings，ADR-106）
-- `analysis/` 場景切分、對話偵測、說話者歸屬、記憶更新驗證、定名提案（naming）
+- `analysis/` 場景切分、對話偵測、說話者歸屬、記憶更新驗證、定名提案（naming）、全書統一（consistency，ADR-131）
 - `memory/` SQLite migrations、repository、檢索（FTS5）、可見性、實體卡（entities）、稱呼表（address）、系列風格（style）
 - `gui/` 本機網頁介面（`ncte gui`：伺服器、讀取模型、寫入動作、靜態網頁）
 - `qa/` 程式 QA 規則；`reports/` 成本／QA／HTML／可驗收（acceptance：做完 ≠ 可匯出 ≠ 品質合格）；`eval/` A/B 評測
