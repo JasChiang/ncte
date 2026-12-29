@@ -6,7 +6,7 @@ README.md 依 ASD-STE100（Simplified Technical English）的原則改寫成中�
 
 | 用這個詞 | 意思 | 不用 |
 |---|---|---|
-| 連線方式 | NCTE 怎麼找到模型：Claude 方案、ChatGPT 方案（Codex）、Gemini API、OpenRouter、fal、本機模型。網頁「設定」的欄位名 | 來源、provider（只在指令、設定值裡出現） |
+| 連線方式 | NCTE 怎麼找到模型：Claude 方案、Antigravity（`agy`＋MCP）、ChatGPT 方案（Codex）、Gemini API、OpenRouter、fal、本機模型。網頁「設定」的欄位名 | 來源、provider（只在指令、設定值裡出現） |
 | 方案 | 使用者自己的訂閱（Claude 訂閱、ChatGPT 訂閱）。「Claude 方案」也是一種連線方式的名字 | 用「方案」指 OpenRouter、Gemini API |
 | 額度 | 訂閱在一段時間內能用的量（5 小時、每週），用完要等重置 | 用量（只指 token 數）、quota |
 | 費用、花費 | 實際付的錢；「照定價約 US$…」是換算的參考，不收費 | — |
@@ -23,6 +23,7 @@ README.md 依 ASD-STE100（Simplified Technical English）的原則改寫成中�
 | 潤稿 | 對照校稿中，意思沒錯但讀起來卡住的地方，不改意思改順 | — |
 | 交叉校稿 | 最後一輪對照校稿改用另一家公司的模型 | — |
 | 重校 | 測試用：由 Opus 依同一套標準再做一次對照校稿，數出留下的錯 | — |
+| 全書統一 | 初譯後、對照校稿前，把同一個東西在各處的不同名稱統一（`consistency`，ADR-131） | 一致性檢查 |
 | 讀者檢查 | 模型只讀中文，找讀者會卡住的地方（`ncte reader-check`） | — |
 | 修正驗收 | 修正後，模型對照原文判斷是否真的修好（`fix_check`，ADR-055） | 對照原文驗收 |
 | 待審 | 修正驗收沒確認修好的譯文（`needs_review`），留給使用者 | — |
@@ -41,4 +42,4 @@ README.md 依 ASD-STE100（Simplified Technical English）的原則改寫成中�
 - 說明文字：一句一件事，一段一個主題。中文一句約 50 字以內；用「；」「，」串起的長句拆開。主動語態。不疊太多修飾語。
 - 警告與限制：先寫風險，再寫要做什麼。
 - 程式碼區塊、指令、數字、日期、連結照原樣保留。
-- 輕小說只寫類型，不寫書名；公共領域作品可以寫書名；Antigravity（`agy`）的結果標為歷史紀錄。
+- 輕小說只寫類型，不寫書名；公共領域作品可以寫書名；舊的 Antigravity 做法（把 `agy` 直接當模型後端，已停用）的結果標為歷史紀錄。

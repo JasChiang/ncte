@@ -13,6 +13,7 @@ NCTE 把日文 EPUB 小說翻成臺灣繁體中文，主要是輕小說。
 | 連線方式 | 要準備什麼 | 費用 |
 |---|---|---|
 | **Claude 方案**（建議、預設） | 你自己的 Claude 訂閱。電腦上裝好並登入 Claude Code。不需要金鑰 | NCTE 不另外收費 |
+| **Antigravity**（`agy`） | 你自己的 Google 帳號。電腦上裝好並登入 Antigravity CLI，再註冊一次 NCTE 的 MCP 伺服器。不需要金鑰 | 用你的 Antigravity 額度，NCTE 不另外收費 |
 | **ChatGPT 方案（Codex，實驗）** | 你已有的 ChatGPT 訂閱 | 用訂閱的額度，NCTE 不另外收費 |
 | **Gemini API**（Google AI Studio 金鑰） | Google AI Studio 金鑰。NCTE 直接連 Google 的 Gemini | Google 依用量向你收費。開始前 NCTE 會估價、設預算上限 |
 | **OpenRouter** | 沒有訂閱時用。要金鑰並儲值。預設模型是 Gemini | 依用量付費 |
@@ -20,11 +21,11 @@ NCTE 把日文 EPUB 小說翻成臺灣繁體中文，主要是輕小說。
 
 「方案」指你自己的訂閱。「額度」指訂閱在一段時間內能用的量，用完要等重置。
 
-> **Google Antigravity（`agy`）的合規用法：請走 MCP + Skill，不當後端代理**
-> - Google 最新的 [Antigravity 條款](https://antigravity.google/terms) 與 [常見問題](https://antigravity.google/docs/faq/) 允許在個人電腦上執行未修改的 `agy -p` 與 MCP／Skill，但明確禁止把 Antigravity harness 改造成外部迴圈或推論後端的「raw model proxy」。
-> - 條款沒有明文說到「由另一個程式（像 NCTE）代為啟動 `agy -p`」算哪一種。NCTE 的做法是只啟動未修改的 `agy`、由它自己透過 MCP 領題作答；這是我們對條款的理解，不是 Google 的保證。介意帳號風險的話，請用其他來源。
-> - 因此 NCTE 維持停用直接把 `agy` 當成模型後端的 `NCTE_LLM_PROVIDER=agy`；若要用 Antigravity 翻譯，請改走官方支援的 MCP 模式：`agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp`（搭配本 repo 內建的 `.agents/skills/ncte-translate`），讓 `agy` 本體自主呼叫 `ncte_start`／`ncte_next_task`／`ncte_submit`／`ncte_export` 完成翻譯。
-> - 若要讓 NCTE 直接發 API 呼叫 Gemini，請選 **Gemini API（Google AI Studio 金鑰）**。
+> **用 Antigravity 之前請先看條款**
+> - Google 的 [Antigravity 條款](https://antigravity.google/terms) 與 [常見問題](https://antigravity.google/docs/faq/) 允許在個人電腦上執行未修改的 `agy -p`、MCP 與 Skill，但禁止把 Antigravity 改造成別的程式的模型後端（raw model proxy）。
+> - 條款沒有明文說到「由另一個程式（像 NCTE）代為啟動 `agy -p`」算哪一種。NCTE 只啟動未修改的 `agy`，由它自己透過 MCP 領題作答。這是我們對條款的理解，不是 Google 的保證。介意帳號風險的話，請用其他連線方式。
+> - 直接把 `agy` 當模型後端的舊做法（`NCTE_LLM_PROVIDER=agy`）維持停用。
+> - 設定方法見下方〈Antigravity（`agy`）〉。
 
 ## 它怎麼翻：先像譯者一樣讀完，再動筆
 一般的機器翻譯一次只看一小段。所以它常常搞錯三件事：這句是誰說的、這個角色是男是女、敘述是不是主角自己在講。日文又常省略主詞，前後文一斷就容易翻錯。
@@ -56,10 +57,11 @@ flowchart LR
    覆核之後，模型做三件事：
    - 歸納人物關係。如果原文寫明是父親還是母親那邊、哥哥還是弟弟，關係裡也寫明，翻譯照著選詞。如果沒寫明，就用不選邊的說法。
    - 整理術語：書中反覆出現的詞在這本書裡的意思，附原文證據。翻譯與對照校稿遇到這個詞時，會附上這個意思。
-   - 定名：決定譯名。「譯名」是名字與稱呼的中文譯法。原文不同的術語用了同一個中文詞時，再問一次是不是不同的東西、要不要分開。
+   - 定名：決定譯名。「譯名」是名字與稱呼的中文譯法。名字的譯法只存在譯名表這一份，後面的步驟都照它。
 4. **翻譯**：一個場景一個請求。請求只附「讀到這裡為止」已知的資訊，所以不劇透。
 5. **檢查、審稿**：
    - 程式檢查殘留假名、簡體字、你／妳等問題。模型確認後修正。
+   - **全書統一**：各章同時翻譯，沒有列進譯名表的東西可能在不同場景有不同名稱（例如「頭盔」與「安全帽」）。初譯後，程式列出各處譯法不同的詞，模型判斷哪些是同一個東西、全書用哪個名稱、要改哪幾處。
    - **對照校稿**：翻完後，模型逐段對照原文檢查譯文。它同時潤稿：意思沒錯、但中文讀起來卡住的地方，在不改意思的前提下改順。
    - **讀者檢查**：模型再像只讀中文的讀者讀一次。卡住的地方改寫，或加譯註。
    - **修正驗收**：每個修正都會再對照原文檢查一次。沒確認修好的不算修好，留給你看。
@@ -71,16 +73,19 @@ flowchart LR
 - **少打擾**：譯名由模型決定、程式檢查，NCTE 不會停下來問你。有疑點的地方自動交給審稿處理。如果想改譯名，可以翻完再改。已翻好的段落會一起換掉。
 
 ### 時間與費用
-一本輕小說約 11–14 萬字。下表是 2026-10-18～19 的整本實測。
+一本輕小說約 11–14 萬字。下表是整本實測：Claude 方案與 OpenRouter 是 2026-10-18～19，Antigravity 是 2026-12-25～28。
 
 | 連線方式 | 時間 | 費用 |
 |---|---|---|
 | Claude 方案 | 實際工作時間約 1.6 小時（3,689 段，同時 2 個請求）。撞到額度上限時會停下來等重置，等待時間另計 | 不另收費。照定價約 US$43。這次沒有量用掉多少額度百分比 |
 | OpenRouter（Gemini） | 約 3 小時 | US$9 左右 |
+| Antigravity（對照校稿交給 Claude 方案的 Opus，同時 5 個工作對話） | 約 1.6 小時（2,639 段）；約 2 小時 10 分（3,485 段，另外等額度重置約 3 小時 25 分） | 不另收費。每本用掉 Antigravity 每週額度約 9–15%，另用 Claude 每週額度約 1–4%（含同時間的其他用途） |
 | Gemini API | 還沒有實測過，時間還沒有數字 | 還沒有數字 |
 
 - OpenRouter：開始前會顯示「約多少、最多多少」。預算上限依「最多」的金額自動設定。
 - Gemini API：和 OpenRouter 用的是同一個 Gemini 模型。估價與預算的做法和 OpenRouter 相同。
+- Gemini 可能漲價：2026-10-24 讀到的 Google 價目表寫明，`gemini-3.8-flash` 從 2027-01-01 起價格加倍。上表是漲價前的花費。開始前請看當下的估價。
+- Antigravity 預設同時 2 個工作對話，會比上表慢。指令加 `--workers 5` 可以和實測一樣；網頁則在 `ncte.yaml` 設 `openrouter.max_concurrency: 5`。
 - Claude 方案的數字出自 2026-10-19 的整本實測。那次用現行的 `claude` 連線方式和預設設定：Sonnet 讀，Opus 翻與檢查；修正驗收、對照校稿、人物關係、覆核的推理程度用 high。見 changelog〈整本實測：新的 claude 來源〉。
 - 那次中途撞到額度上限，等了約 4 小時才重置。從開始到結束約 5.6 小時。
 
@@ -97,7 +102,9 @@ flowchart TD
   F -->|"名字與稱呼的譯法"| G["逐場景翻譯"]
   G -->|"譯文、譯者自己標的疑點"| H["確認疑點、審稿"]
   H -->|"問題與建議"| I["修正、對照原文驗收"]
-  G -->|"整本譯文"| J["對照校稿"]
+  G -->|"整本譯文"| N["全書統一"]
+  N -->|"名稱不一致的地方"| I
+  N -->|"名稱一致的譯文"| J["對照校稿"]
   J -->|"錯誤與修法"| I
   J -->|"校過的中文"| K["讀者檢查"]
   K -->|"讀不懂的地方"| I
@@ -114,7 +121,8 @@ flowchart TD
 | 定名 | 決定名字與稱呼的中文 | 譯名 |
 | 翻譯 | 一個場景一個請求，帶著到這裡為止記下的內容 | 譯文、譯者自己標的疑點 |
 | 確認、審稿 | 程式和譯者標出疑點。模型帶前後文確認後審稿 | 要修的問題 |
-| 對照校稿 | 逐段對照原文（Claude 方案做兩輪） | 錯誤與修法；意思對但讀起來卡住的地方的改寫（潤稿） |
+| 全書統一 | 找出同一個東西在各處用了不同名稱的地方，決定全書用哪一個 | 要統一的段落與名稱 |
+| 對照校稿 | 逐段對照原文（Claude 方案與 Codex 做兩輪） | 錯誤與修法；意思對但讀起來卡住的地方的改寫（潤稿） |
 | 讀者檢查 | 只讀中文，找讀者會卡住的地方 | 讀不懂的地方 |
 | 修正、驗收 | 帶著問題重譯，再對照原文看是否真的修好。沒確認的不算修好 | 驗收過的譯文 |
 | 匯出 | 重建 EPUB 並驗證 | 完成的書與報告 |
@@ -141,6 +149,20 @@ flowchart TD
 ![人物關係圖](docs/images/graph.png)
 
 ## 測試結果
+**Antigravity 翻譯、Claude 對照校稿的整本實測**（2026-12-25～28，兩本輕小說，各跑一次。`gemini-4-hydrogen-medium` 翻譯與修正，Claude Opus 對照。細節見 [`docs/changelog.md`](docs/changelog.md)）
+
+| 檢查 | 怎麼量 | 奇幻（3,485 段） | 校園日常（2,639 段） |
+|---|---|---|---|
+| 對照校稿的修改 | 抽 80 段盲評 | 75 段變好、4 段差不多、1 段變差 | 76 段變好、1 段差不多、3 段變差 |
+| 剩下的錯 | 抽 360 段，對照原文細讀 | 4 處明顯的錯、36 處小問題 | 5 處明顯的錯、39 處小問題 |
+| 誰說的 | 由沒看過答案的模型只看日文判斷，再比對 | 115 句中 102 句相同、7 句錯、6 句留空 | 166 句中 163 句正確、1 句錯、2 句原文沒寫明 |
+| 你／妳 | 全書，對單一對象說的台詞 | 1 處錯 | 沒有錯 |
+
+- 兩本都全部有譯文，沒有失敗的請求。
+- 兩本都**沒有**通過「可驗收」：奇幻有 6 段、校園日常有 1 段要人看，也各有嚴重問題未解決。
+- 評審都是 Claude，對照校稿的也是 Claude，可能偏向自己的意見。細讀只看了約一成。
+- 「全書統一」與「有爭議的修正再問一次」是這兩次實測之後才加的。它們只在這兩本的複本上分開測過，還沒有從頭跑一本，看合在一起的效果。
+
 > 下面「輕小說」與「公共領域作品」兩個表，都是 2026-10-17 審查（[`docs/audit-2026-10-17.md`](docs/audit-2026-10-17.md)）之前跑的。當時審稿後的修正只經程式檢查，沒有做修正驗收。
 > - 數字來自與正式中文版的逐句對照與人工抽查，**不是**人工標註的語義正確率。
 > - 「高品質譯本」目前還沒有足夠證據。待驗證的項目見審查報告第五節。
@@ -164,7 +186,7 @@ flowchart TD
 | 夏目漱石『吾輩は猫である』（30 段） | 以貓為敘述者的特殊自稱 | 自稱原本「我」「吾輩」混用。改成讀的階段決定、全書固定後，17 段一致。主人的日記仍用「我」 |
 | 夢野久作『ドグラ・マグラ』（150 段） | 第一人稱、失憶的敘述者 | 人稱判斷正確 |
 
-**（歷史紀錄）Antigravity 連線方式整本**（這個連線方式已停用，見最上方的說明。結果留作 Gemini Flash 的參考）
+**（歷史紀錄）舊的 Antigravity 做法整本**（把 `agy` 直接當模型後端，已停用，不是現在的 Antigravity 連線方式。結果留作 Gemini Flash 的參考）
 - 範圍：2026-10-21～22，近未來科幻那本，約 3,300 段，所有步驟用 Gemini Flash。
 - 時間與額度：約 14 小時、782 個請求，用掉 Google 每週額度約 47%。最慢的是兩輪對照校稿（高推理，約 5 小時 20 分）。
 - 盲評：和 10/16 用 OpenRouter 翻的舊版比 60 段。評審看前後各五段原文，以及兩版各自的前後文。結果：新版較好 9、舊版較好 15、相同 36。判為意思錯的：新版 0、舊版 2。新版輸的多是用詞。
@@ -184,13 +206,13 @@ flowchart TD
 | OpenRouter：Gemini（`gemini-3.8-flash`） | 約 3 小時 | US$9.10 | 4 句 | 未用同一方法測（逐段對照正式中文版的結果見 changelog） |
 
 怎麼讀這個表：
-- 第一列是現行 `claude` 連線方式的整本實測（2026-10-19）。時間是實際工作時間，不含等額度重置。
+- 第一列是 `claude` 連線方式的整本實測（2026-10-19）。之後的流程改動還沒有用 Claude 方案重跑整本。時間是實際工作時間，不含等額度重置。
 - 下面三列 Claude 出自 ncte-agent 的 drive。那時每步的推理程度沒有傳給 `claude -p`，對照校稿與修正驗收不是 high。重校用 medium 與較舊的對照校稿提示詞（見 changelog 2026-10-19 節）。
 - 所以第一列和下面三列的重校數字不能直接比。第一列用 high 與新的提示詞（多了褒貶與語氣的規則）。同一份譯文用 medium 重校是 8 處。high 與 medium 兩輪只重疊 4 處：單輪重校本身的差異就有三四處。
 - 你／妳是同一段落和正式中文版逐句比對。其中幾句四個版本都一樣、只和正式中文版不同，因為前後文本身有兩種讀法。
 - 全部 Sonnet 雖然單價低，但初稿錯得多，對照校稿後要逐段重譯。所以花費反而和預設組合差不多。
 
-**現行流程的抽樣**（2026-10-18，OpenRouter／Gemini，三本各前 300 段，與正式中文版逐段對照。細節見 [`docs/changelog.md`](docs/changelog.md)）
+**三本各 300 段的抽樣**（2026-10-18 的流程，OpenRouter／Gemini，三本各前 300 段，與正式中文版逐段對照。細節見 [`docs/changelog.md`](docs/changelog.md)）
 
 | 類型 | 考驗的地方 | 結果 |
 |---|---|---|
@@ -213,12 +235,14 @@ flowchart TD
    結果：瀏覽器打開 NCTE。
 4. 按右上角「設定」，確認連線方式：
    - **Claude 方案**（預設）：如果顯示「找到 Claude Code」，就可以開始。如果找不到，先安裝 [Claude Code](https://docs.claude.com/en/docs/claude-code)，再在終端機執行 `claude` 登入。
+   - **Antigravity**：「連線方式」改選「Antigravity Translation Agent（agy + MCP）」。先照下方〈Antigravity（`agy`）〉註冊一次 MCP 伺服器。
+   - **Codex**：「連線方式」改選「Codex（ChatGPT 方案）」。先安裝 Codex，再在終端機執行 `codex login`。
    - **Gemini API**：「連線方式」改選「Gemini API（Google AI Studio 金鑰）」。貼上在 [Google AI Studio](https://aistudio.google.com/apikey) 建立的金鑰（做法見下方〈Gemini API〉）。估價與預算上限和 OpenRouter 相同。
    - **OpenRouter**：「連線方式」改選 OpenRouter。貼上 [OpenRouter](https://openrouter.ai/keys) 金鑰，並儲值。開始前會顯示估價：約多少、最多多少，每個步驟都算進去。預算上限依「最多」的金額自動設定，只用來擋異常。花費到上限時，NCTE 會先停下來問你。
 5. 在書庫頁，把 EPUB 拖進去。
 6. 選系列。
 7. 在書的概況頁，按「開始翻譯」。
-   - NCTE 先讀完整本再翻。讀的階段約占費用一半，這時還看不到譯文。
+   - NCTE 先讀完整本再翻。讀的階段約占費用四到五成，這時還看不到譯文。
    - 譯名由模型決定、程式檢查，NCTE 不會停下來問你。如果想改，翻完後到「定名」頁改。已翻好的段落會一起換掉。
    - 你可以暫停。關掉視窗也不會遺失進度。下次按「繼續」，接著做。
 8. 翻完後，在概況頁按「匯出 EPUB」。
@@ -232,6 +256,8 @@ flowchart TD
 | 連線方式 | 預設模型 |
 |---|---|
 | Claude 方案 | 讀書的步驟（切場景、讀場景、記憶整理、角色印象、體例）用 Sonnet。其他步驟用 Opus：翻譯、術語定義、定名、覆核、人物關係、規則確認、審稿、對照校稿、讀者檢查、修正驗收（比較見上方〈整本比較〉） |
+| Antigravity | 所有步驟用 `gemini-4-hydrogen-medium`。可以在網頁設定或用 `--model` 換 |
+| Codex | 所有步驟用 `codex/gpt-6.1-sol` |
 | OpenRouter | `google/gemini-3.8-flash`。同一章節的比較裡，更便宜的模型會忽略角色性別（你／妳），或整批改寫成簡體（[`docs/changelog.md`](docs/changelog.md)） |
 | Gemini API | 同一個模型，`gemini/gemini-3.8-flash` |
 
@@ -298,6 +324,8 @@ flowchart LR
 
 **用 Antigravity 翻譯、選「Claude Opus」交叉校稿時（ADR-126）**：對照校稿分成兩個模型做。`agy` 先單獨讀中文，Claude 再拿讀到的內容對照原文找錯；修改與驗收仍由 `agy` 做。其他模型的交叉校稿還沒有量過這種做法，照原本的方式一步校完。
 
+**有爭議的修正再問一次（ADR-130）**：交叉校稿的模型指出一處錯，修正後，修正驗收卻不同意時，NCTE 在校稿結束時附上兩邊的理由，再問交叉校稿的模型一次。它判斷「修好了」就採用修正；它判斷「原本就沒錯」就維持原譯文；其他情況留給你看。每個修正只問一次。
+
 ### 每本書用了多少額度
 Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗（5 小時、每週）已經用到幾 %。書的總覽頁（和 `ncte report --book …`）顯示兩項：這本書從第一個請求到最後一個請求用掉了幾 %，以及 token 數。
 
@@ -306,17 +334,42 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 - 同一時段你在別處用同一個方案，也會算進去。
 - 如果中途額度重置，會從 0 重新累加。
 
-### 讓 agent 自己回答（Antigravity `agy`／Claude Code／Codex + MCP）
-- **Antigravity（`agy`）**（條款說明見最上方）：安裝選用套件 `pip install -e '.[agent]'` 後，註冊一次 MCP 伺服器：
-  ```bash
-  agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
-  ```
-  本 repo 的 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md) 會被 `agy` 自動載入；你可以：
-  - **在網頁介面（GUI）一鍵執行**：`ncte gui` →「設定 → 連線方式」選 **Antigravity Translation Agent（agy + MCP）**、選模型，回到書庫頁即可按「開始翻譯」或「只讀建立系列記憶（不翻譯）」，系統會按階段（讀場景／讀後整理／翻譯正文／校稿檢查）啟動未修改的 `agy -p` 透過 MCP 自主完成，支援即時進度、暫停與續跑。每個 `agy` 工作對話都在空的暫存資料夾裡執行，只能領題、交卷和讀題目檔，不能執行指令、寫檔、上網或讀 `.env`。
-  - **在指令列執行**：`ncte agent agy 書.epub -w 工作區 [--model gemini-4-hydrogen-medium] [--read-only] [--cross-proofread claude/opus]`（最後一項讓另一家的模型做對照校稿，也可以寫 `codex/gpt-6.1-sol`；會用到那個方案的額度；網頁在「設定 → 交叉校稿」選），或直接開互動式 `agy`／`agy --model gemini-4-hydrogen-medium -p "用 ncte MCP 工具翻譯 書.epub 並匯出"`。
-- **Claude Code／Codex**：
-  - 用 MCP：`claude mcp add ncte -- ncte mcp`；skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
-  - 用指令：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
+### Antigravity（`agy`）
+使用前先看最上方的條款說明。
+
+1. 安裝並登入 Antigravity CLI（`agy`）。
+2. 在 NCTE 資料夾安裝選用套件：`pip install -e '.[agent]'`。
+3. 註冊一次 MCP 伺服器（路徑換成你的 NCTE 資料夾）：
+   ```bash
+   agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
+   ```
+4. 選一種方式開始：
+   - **網頁**：在「設定 → 連線方式」選「Antigravity Translation Agent（agy + MCP）」，再選模型。回到書的概況頁，按「開始翻譯」。可以看進度、暫停、續跑。
+   - **指令**：
+     ```bash
+     ncte agent agy 書.epub -w 工作區 --workers 5 --cross-proofread claude/opus
+     ```
+
+指令的選項：
+
+| 選項 | 作用 |
+|---|---|
+| `--workers` | 同時幾個工作對話（1–6，預設 2） |
+| `--cross-proofread` | 對照校稿交給另一家的模型，例如 `claude/opus` 或 `codex/gpt-6.1-sol`。會用到那個方案的額度。網頁在「設定 → 交叉校稿」選 |
+| `--model` | 換模型。預設 `gemini-4-hydrogen-medium` |
+| `--read-only` | 只讀、不翻譯（見下一節） |
+| `--resume` | 接著做工作區裡沒做完的翻譯 |
+
+要知道的事：
+- NCTE 依階段（讀場景、讀後整理、翻譯、檢查）啟動未修改的 `agy -p`。`agy` 透過 MCP 領題、作答、交卷。NCTE 檢查答案、管理記下的內容。
+- 每個工作對話都在空的暫存資料夾裡執行。它只能領題、交卷和讀題目檔，不能執行指令、寫檔、上網或讀 `.env`。
+
+### 讓 agent 自己回答（Claude Code／Codex／互動式 `agy`）
+你也可以自己開一個 agent，讓它逐題回答：
+- **用 MCP**：先裝選用套件 `pip install -e '.[agent]'`。
+  - Claude Code：`claude mcp add ncte -- ncte mcp`。skill 在 [`skills/ncte-translate`](skills/ncte-translate/SKILL.md)（可複製或連結到 `~/.claude/skills/`）。
+  - 互動式 `agy`：照上一節註冊後，請它「用 ncte MCP 工具翻譯 書.epub 並匯出」。它會自動載入 [`.agents/skills/ncte-translate`](.agents/skills/ncte-translate/SKILL.md)。
+- **用指令**：`ncte agent start 書.epub -w 工作區 [--read-only]`，再逐題執行 `ncte agent next` → 回答 → `ncte agent submit`。
 
 ### 官方中文版出到一半的系列（只讀模式＋對齊抽譯名）
 如果前幾集已有官方中文版，只想從最新未代理的集數開翻：
@@ -330,7 +383,7 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
    ncte official status vol1_ja.epub
    ```
 3. 接著把未出版的新一集匯入同一個系列正常翻譯，即可自動沿用官方譯名、稱呼與角色口吻範例。
-4. 以上「只讀建立系列記憶」與「上傳並對齊官方繁中 EPUB／抽取官方譯名與稱呼」也都能在 `ncte gui` 的書籍總覽頁直接操作。
+4. 以上「只讀建立系列記憶」與「上傳並對齊官方繁中 EPUB／抽取官方譯名與稱呼」也都能在 `ncte gui` 的書籍總覽頁直接操作。例外：連線方式是 Antigravity 時，網頁不能抽取官方譯名，請先換成其他連線方式，或用指令 `ncte official extract`。
 
 > 開發狀態與測試紀錄：[`docs/changelog.md`](docs/changelog.md)　決策：[`docs/decisions.md`](docs/decisions.md)　架構：[`docs/architecture.md`](docs/architecture.md)
 
@@ -340,9 +393,13 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 | 連線方式 | 送到哪裡 | 要確認什麼 |
 |---|---|---|
 | Claude 方案 | 經 Claude Code 送到 Anthropic | 適用你的 Claude 帳號的資料設定 |
+| Antigravity | 經 `agy` 送到 Google | 適用你的 Google 帳號與 Antigravity 的資料設定 |
+| ChatGPT 方案（Codex） | 經 Codex CLI 送到 OpenAI | 適用你的 ChatGPT 帳號的資料設定 |
 | OpenRouter | 由 OpenRouter 路由給第三方模型供應商（例如 Google） | 各供應商的資料保留／訓練政策不同。請在 OpenRouter 帳號的 Privacy 設定中確認 |
 | Gemini API | 直接送到 Google | Google 說明免費方案的提示與回應可能用來改進它的產品，付費方案不會（以 Google 的服務條款為準） |
 | 本機模型（實驗） | 不送出去。完全在這台電腦上跑 | 品質與速度看你的電腦與模型，目前還比不上 Claude 方案或 Gemini |
+
+如果打開交叉校稿，書的內容也會送到你選的那一家。
 
 **權利**：只處理你有權使用的無 DRM EPUB。翻譯輸出不代表你取得再散布或公開分享的權利。
 
@@ -545,7 +602,9 @@ ncte memory     ./samples/book.epub --search 銀の鍵
 2. context 模式把整集依序讀完：說話者、角色、性別、稱呼、事實、摘要。
 3. 覆核：把有爭議的判斷帶著前後文再看一次（ADR-033）。沒有爭議時，不發請求。
 4. 定名：請模型為名字與稱呼提出譯名，包括其他選項與理由。
-5. 逐場景翻譯。
+5. 逐場景翻譯。各章同時進行，同一章的場景照順序。
+
+翻完後接著做全書統一、對照校稿、讀者檢查。不要全書統一時，設 `context.consistency: false`（ADR-131）。
 
 **可再確認的譯名**：重要、而且有不同譯法的項目，列為「可再確認」。例如主要角色名、常用稱呼、中文只剩一個字的人名。
 - 預設不暫停（`context.naming = "auto"`，ADR-035）。
@@ -574,7 +633,8 @@ ncte gui            # 開啟 http://127.0.0.1:8780/ （只有這台電腦能開�
 | 頁面或功能 | 內容 |
 |---|---|
 | 翻譯 | 上傳 EPUB；開始／暫停／繼續翻譯（各階段進度與花費）；匯出與下載 |
-| 設定 | 連線方式（Claude 方案、ChatGPT 方案、Gemini API 金鑰或 OpenRouter 金鑰與餘額） |
+| 設定 | 連線方式（Claude 方案、Antigravity、ChatGPT 方案、Gemini API 金鑰、OpenRouter 金鑰與餘額、fal、本機模型）；交叉校稿 |
+| 系列的前幾集 | 只讀不翻；上傳並對齊官方中文版、抽取譯名與稱呼 |
 | 對照審稿 | 點譯文直接修改、刪除譯註。每段可展開前後各 3 段。標出模型沒把握或證據核對不過的台詞，以及覆核結果 |
 | 定名 | 看例句選譯名；同一暱稱已定的譯名 |
 | 角色檔案 | 性別與依據，可修改 |
@@ -582,7 +642,7 @@ ncte gui            # 開啟 http://127.0.0.1:8780/ （只有這台電腦能開�
 | 故事進度、名詞與稱呼 | 各有一頁 |
 
 - 網頁開始的翻譯，固定用預設模型。
-- OpenRouter 的預算依估價自動設定（ADR-034）。Claude 方案不設預算（ADR-062）。
+- OpenRouter 的預算依估價自動設定（ADR-034）。訂閱方案不設預算（ADR-062）。
 
 ### 品質控制與人工校正
 ```bash
@@ -602,8 +662,10 @@ ncte glossary define ./samples/book.epub 詞 "意思"     # 自己寫某個術�
 
 | 連線方式 | 預設輪數 | 原因 |
 |---|---|---|
-| Claude 方案 | 兩輪（第二輪在第一輪修完後再校整本） | 多用的是訂閱額度，不另花錢 |
-| OpenRouter／fal | 一輪 | 每一輪都要付費 |
+| Claude 方案、Codex | 兩輪（第二輪在第一輪修完後再校整本） | 多用的是訂閱額度，不另花錢 |
+| OpenRouter／fal／Gemini API | 一輪 | 每一輪都要付費 |
+| Antigravity | 一輪 | 改成先單獨讀中文、再對照原文（見下） |
+| 本機模型 | 一輪 | — |
 
 要改輪數，設 `context.proofread_passes`（1–3；設定檔寫了就照設定檔），或在指令加 `--passes`（ADR-066）。
 
@@ -630,6 +692,7 @@ ncte glossary define ./samples/book.epub 詞 "意思"     # 自己寫某個術�
 
 人工改過的譯文，不會被機器修正蓋掉。
 
+- 有開交叉校稿時，它指出、但驗收不同意的修正，會再問它一次（見〈交叉校稿〉）。
 - 如果段落被內容過濾擋下，或請求失敗，這段不算審過，原本的疑點不會被清掉。因此「待審」可能比以前多：那是過去被當成已修好的部分。
 - 設定 `review.fix_check: false` 可以省下修正驗收。但這樣修正一律記為「未驗證」，不會算成修好。
 
@@ -680,7 +743,7 @@ context 模式的順序：
 2. 決定名字與稱呼的譯名。
 3. 逐場景翻譯。翻譯時只帶入「該場景之前已揭露」的記下內容。人物卡、說話者、稱呼、敘述視角都用當時已知的名字。
 4. 對被標記的單元做一次審稿。
-5. 翻完後做對照校稿、讀者檢查。每個修正都做修正驗收。
+5. 翻完後依序做全書統一、對照校稿、讀者檢查。每個修正都做修正驗收。
 
 詳見 [`docs/architecture.md`](docs/architecture.md)。
 
@@ -709,7 +772,9 @@ context 模式的順序：
 ## 已知限制
 ### 測試範圍
 - 真實模型的 A/B 評測，與人工標註的語義評測，尚未執行。
-- 現行流程的整本實測只有一本（四種模型組合），另有三本各 300 段的抽樣。
+- 近期的整本實測只有兩本，都用 Antigravity 翻譯（2026-12，各跑一次）。Claude 方案與 OpenRouter 的整本實測是 2026-10 的流程。最新的流程（ADR-130、131）還沒有從頭跑過整本。
+- 評分大多由模型做，不是人工標註。
+- Codex 還沒有整本實測。
 - 其他出版社的 EPUB 格式可能遇到新的狀況。
 - Gemini API 連線方式還沒有用真的金鑰實測過。請求格式、結構化輸出、推理程度、用量欄位，都照 Google 的 API 文件（2026-10-24 讀）實作，並以離線測試驗證。第一次使用時，建議先拿一小段試（`--limit-units`）。
 
@@ -730,7 +795,7 @@ context 模式的順序：
 |---|---|
 | Claude Code | 可以整個換掉它的系統提示，不帶任何工具，最接近直接呼叫模型。每個請求多約一千 token |
 | Codex | 可以換掉內建指示、關掉大部分功能。但每個請求仍帶約八千 token 的固定說明，比較吃額度 |
-| Antigravity（`agy`） | 直接當後端代理的 `agy` provider 維持停用（Google [條款](https://antigravity.google/terms) 禁止把 Antigravity harness 改造成外部迴圈或推論後端的 raw model proxy）。若要使用 Antigravity，改走條款明文允許的 **MCP + Skill** 模式（`agy mcp add ncte -- ncte mcp`），讓 `agy` 本體自主呼叫工具完成翻譯；要直接走 API 請用 Gemini API 金鑰 |
+| Antigravity（`agy`） | 不當成單純的模型用，而是讓它自己透過 MCP 領題作答（見〈Antigravity（`agy`）〉）。直接當後端代理的 `agy` provider 維持停用（Google [條款](https://antigravity.google/terms) 禁止把 Antigravity harness 改造成外部迴圈或推論後端的 raw model proxy）。要直接走 API，請用 Gemini API 金鑰 |
 
 ### 內容審查
 雲端模型可能誤擋正常段落，例如未成年角色加上可疑大人的情境。NCTE 這樣處理：
@@ -739,7 +804,7 @@ context 模式的順序：
 - 仍被擋的段落：保留原文，或只用程式分析，並列入報告。
 
 ### 速度與順序
-- context 模式依場景順序執行，不使用併發，因為記下的內容要依序更新。baseline 模式可併發。
+- context 模式依場景順序讀全書，因為記下的內容要依序更新。讀完之後，翻譯各章同時進行，整理與檢查的請求也同時送。同時幾個由 `openrouter.max_concurrency` 決定（預設 2）。
 - 先讀再翻時，第一段譯文要等整集讀完才會出現。讀的階段約占總費用四成。
 - 如果預算在讀的階段用完，不會有任何譯文。
 - 網頁介面同時只翻一本書。
@@ -752,6 +817,8 @@ context 模式的順序：
 
   核對不過時，NCTE 保留模型的答案，標為推測，並交給覆核。程式不解析日文文法。
 - 「這句話對誰說」是模型的判斷，分明確與推測（ADR-060）。推測的，只在本段上下文也支持時，才決定你／妳。
+- 全書統一每次大約只找到三分之二的不一致，而且只處理東西的名稱。同一個角色有時用「您」、有時用「你／妳」這類稱呼不一致，目前沒有處理。
+- 中文本身不通順的句子，讀者檢查很少抓到，主要靠對照校稿。
 - 同一角色的不同稱呼，只在有原文證據（或人工連結）時才合併。名字揭曉時的合併，只在揭曉位置之後可見（ADR-032）。被覆核質疑的合併會列為待確認，不會自動拆開。
 - 先用稱號或描述登場的人物（「英雄」「黑髮的女性」），模型讀到名字後，人物卡改用名字，稱號留作別名（ADR-109）。
 - 職業、身分的詞（「侍者」「士兵」）指當下擔任的人。原文看不出是前面那位時，模型另建一張卡，交給覆核確認（ADR-110）。
@@ -767,25 +834,28 @@ context 模式的順序：
 
 ## 專案結構
 ```
-src/ncte/  cli.py cli_memory.py cli_agent.py config.py library.py workspace.py series.py lexicon.py exporter.py samples.py
-  epub/        security parser units reassemble validate matter series_meta
-  llm/         base claude_cli codex_cli gemini openrouter fal_openrouter local routing fake schemas prompt_loader short_ids cost
-  agent/       tasks client runner mcp_server（agent 逐題回答：`ncte agent …`、`ncte mcp`）
-  translation/ orchestrator context_pipeline translator context_builder review rename edits cache dryrun
-  analysis/    scene scene_windows split_read dialogue speaker narration reference_resolution memory_update verify
-               relations impressions house_style terms naming proofread reader
+src/ncte/  cli.py cli_memory.py cli_agent.py config.py library.py workspace.py series.py lexicon.py exporter.py samples.py errors.py
+  epub/        security parser chapters units reassemble validate matter series_meta
+  llm/         base claude_cli codex_cli agy_cli（停用） gemini openrouter fal_openrouter local plamo routing fake schemas prompt_loader short_ids cost
+  agent/       tasks client runner mcp_server agy_driver（agent 逐題回答：`ncte agent …`、`ncte mcp`；啟動 `agy`）
+  translation/ orchestrator context_pipeline translator context_builder review rename edits headings cache dryrun run_lock
+  analysis/    scene scene_windows split_read dialogue speaker speaker_codes lookback narration reference_resolution
+               memory_update verify gender_gaps relations impressions house_style terms naming official
+               false_friends consistency proofread reader
   memory/      db repository retrieval visibility entities address style terms
   gui/         server data actions manage runner static/
   qa/          rules recheck second_person typeset
   reports/     cost_report qa_report html_report codex acceptance
-  eval/        dataset metrics runner data/ncte_eval_v1.json
-prompts/<task>/v1.md   版本化 prompt（scenes / scene_windows / scene_analyze / memory_update / verify / relations / impressions / house_style / terms /
-                       naming / translate / confirm / review / fix_check / proofread / reader）；修改後下一次執行生效（`ncte gui` 要重開），
+  eval/        dataset metrics runner fix_check retranslate data/ncte_eval_v1.json
+prompts/<task>/v1.md   版本化 prompt（scene_windows / scene_analyze / scene_read / speaker_lookback / memory_update / verify / gender_gaps /
+                       relations / impressions / house_style / terms / terms_candidates / naming / official_extract / translate /
+                       confirm / review / fix_check / false_friends / consistency / chinese_read / proofread /
+                       proofread_compare / reader；共用的段落在 _shared/）；修改後下一次執行生效（`ncte gui` 要重開），
                        同一主版本內修改不會讓舊譯文失效
 NCTE.command           Finder 雙擊啟動網頁介面
-skills/ncte-translate/ Claude Code 的 skill（複製或連結到 ~/.claude/skills/）
+skills/ncte-translate/ Claude Code 的 skill（複製或連結到 ~/.claude/skills/）；.agents/skills/ 是給 agy 的同一份
 tests/                 unit / integration / eval（全部離線）
-scripts/make_sample_epub.py   產生自製測試 EPUB
+scripts/make_sample_epub.py   產生自製測試 EPUB；bench_plamo.py 比較 PLaMo 直翻
 ```
 
 ## 開發里程碑
@@ -811,3 +881,7 @@ scripts/make_sample_epub.py   產生自製測試 EPUB
 - 修正驗收與可驗收報告
 - Claude 方案（訂閱當模型）
 - agent 逐題回答（MCP、skill）
+- Antigravity 連線方式（`agy`＋MCP）
+- 只讀模式、對齊官方中文版抽譯名
+- 交叉校稿；先單獨讀中文再對照原文的校稿
+- 全書統一
