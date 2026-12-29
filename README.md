@@ -338,7 +338,10 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
 使用前先看最上方的條款說明。
 
 1. 安裝並登入 Antigravity CLI（`agy`）。
-2. 在 NCTE 資料夾安裝選用套件：`pip install -e '.[agent]'`。
+2. 在終端機進入 NCTE 資料夾，安裝選用套件。雙擊 `NCTE.command` 不會裝這一項。如果還沒有 `.venv` 資料夾，先雙擊一次 `NCTE.command`：
+   ```bash
+   .venv/bin/pip install -e '.[agent]'
+   ```
 3. 註冊一次 MCP 伺服器（路徑換成你的 NCTE 資料夾）：
    ```bash
    agy mcp add ncte /path/to/ncte/.venv/bin/ncte mcp
@@ -347,7 +350,7 @@ Claude 方案與 Codex 的每個請求，都會記下你的方案在各時間窗
    - **網頁**：在「設定 → 連線方式」選「Antigravity Translation Agent（agy + MCP）」，再選模型。回到書的概況頁，按「開始翻譯」。可以看進度、暫停、續跑。
    - **指令**：
      ```bash
-     ncte agent agy 書.epub -w 工作區 --workers 5 --cross-proofread claude/opus
+     .venv/bin/ncte agent agy 書.epub -w 工作區 --workers 5 --cross-proofread claude/opus
      ```
 
 指令的選項：
